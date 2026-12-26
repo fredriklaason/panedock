@@ -51,6 +51,10 @@ enum Windows {
         return CGRect(origin: position, size: size)
     }
 
+    static func supportsRole(_ role: String?) -> Bool {
+        role == kAXStandardWindowSubrole || role == kAXDialogSubrole
+    }
+
     static func read(_ app: Application) -> [Window]? {
         let root = AXUIElementCreateApplication(app.pid)
         AXUIElementSetMessagingTimeout(root, 0.18)
@@ -81,7 +85,7 @@ enum Windows {
             guard AXUIElementCopyMultipleAttributeValues(element, keys, [], &values) == .success,
                 let fields = values as? [Any], fields.count == 6,
                 let role = fields[0] as? String,
-                role == kAXStandardWindowSubrole || role == kAXDialogSubrole
+                supportsRole(role)
             else { return nil }
             return Window(
                 pid: app.pid, element: element, appName: app.name,
@@ -120,7 +124,7 @@ enum Windows {
         guard window.isOpening else { return true }
         AXUIElementSetMessagingTimeout(window.element, 0.18)
         let role = attribute(kAXSubroleAttribute, of: window.element) as? String
-        return role == kAXStandardWindowSubrole || role == kAXDialogSubrole
+        return supportsRole(role)
     }
 
     // Use the window's own close button so the owning app can ask to save.

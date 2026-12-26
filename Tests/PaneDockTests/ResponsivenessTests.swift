@@ -84,15 +84,55 @@ final class ResponsivenessTests: XCTestCase {
         }
     }
 
+    @MainActor func testPinnedBrowserKeepsOneSlotWhilePanelAppearsAndLastWindowCloses() async {
+        let pin = PinnedApp(
+            id: "com.brave.Browser", name: "Brave", url: URL(fileURLWithPath: "/Brave.app"))
+        let app = Application(pid: fast.pid, name: pin.name, active: true, bundleID: pin.id)
+        let browser = Window(
+            pid: app.pid, element: AXUIElementCreateSystemWide(), appName: app.name, title: "Tab",
+            minimized: false, focused: true)
+        let panel = AXUIElementCreateApplication(1)
+        var requests: [([Window]?) -> Void] = []
+        let monitor = WindowMonitor(
+            checkRole: { _, finish in finish(Windows.supportsRole(kAXFloatingWindowSubrole)) },
+            fetch: { _, finish in requests.append(finish) })
+        defer { monitor.stop() }
+        var counts: [Int] = []
+        monitor.onChange = { windows, _ in
+            let plan = AppArrangement(
+                order: .custom, windows: windows, pins: [pin], excluded: [], bundleIDs: [app.pid: pin.id],
+                launchDates: [:], custom: CustomOrder(saved: [pin.id]))
+            counts.append(plan.icons.count)
+        }
+        func flush() async {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+        }
+        monitor.scan([app], full: true, changed: [])
+        requests[0]([browser])
+        await flush()
+        monitor.refresh(app.pid, created: panel)
+        await flush()
+        requests[1]([browser])
+        await flush()
+        monitor.destroyed(browser.element, pid: app.pid)
+        await flush()
+        XCTAssertGreaterThanOrEqual(counts.count, 3)
+        XCTAssertEqual(counts, Array(repeating: 1, count: counts.count))
+    }
+
     @MainActor func testCreationAppearsDuringFocusReadAndReusesItsResult() async {
         let element = AXUIElementCreateSystemWide()
         let item = Window(
             pid: fast.pid, element: element, appName: fast.name,
             title: "Document", minimized: false, focused: true)
         var requests: [([Window]?) -> Void] = []
-        let monitor = WindowMonitor { _, finish in requests.append(finish) }
+        let monitor = WindowMonitor(
+            checkRole: { _, finish in finish(true) },
+            fetch: { _, finish in requests.append(finish) })
         defer { monitor.stop() }
-        let visible = expectation(description: "app icon appears before AX answers")
+        let visible = expectation(description: "app icon appears before the full scan completes")
         let updated = expectation(description: "confirmed window replaces placeholder")
         monitor.onChange = { windows, fresh in
             XCTAssertEqual(windows.count, 1)
@@ -120,7 +160,9 @@ final class ResponsivenessTests: XCTestCase {
     @MainActor func testUnconfirmedCreationGetsOneVerificationAndRollsBackOnFailure() async {
         let element = AXUIElementCreateSystemWide()
         var requests: [([Window]?) -> Void] = []
-        let monitor = WindowMonitor { _, finish in requests.append(finish) }
+        let monitor = WindowMonitor(
+            checkRole: { _, finish in finish(true) },
+            fetch: { _, finish in requests.append(finish) })
         defer { monitor.stop() }
         let visible = expectation(description: "older snapshot does not hide the opening window")
         let removed = expectation(description: "failed verification drops placeholder")
@@ -148,7 +190,10 @@ final class ResponsivenessTests: XCTestCase {
             pid: fast.pid, element: AXUIElementCreateSystemWide(), appName: fast.name,
             title: "Short lived", minimized: false, focused: false)
         var requests: [([Window]?) -> Void] = []
-        let monitor = WindowMonitor { _, finish in requests.append(finish) }
+        var roleResult: ((Bool) -> Void)?
+        let monitor = WindowMonitor(
+            checkRole: { _, finish in roleResult = finish },
+            fetch: { _, finish in requests.append(finish) })
         defer { monitor.stop() }
         let drained = expectation(description: "closed before first frame")
         monitor.onChange = { windows, fresh in
@@ -158,6 +203,8 @@ final class ResponsivenessTests: XCTestCase {
         monitor.scan([fast], full: true, changed: [])
         monitor.refresh(fast.pid, created: item.element)
         monitor.destroyed(item.element, pid: fast.pid)
+        XCTAssertNotNil(roleResult)
+        roleResult?(true)
         requests.first?([item])
         requests.last?([])
         await fulfillment(of: [drained], timeout: 1)

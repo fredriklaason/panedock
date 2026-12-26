@@ -4,16 +4,25 @@ import AppKit
 // main, with at most one full read and one pending refresh per process.
 final class WindowMonitor {
     typealias Fetch = (Application, @escaping ([Window]?) -> Void) -> Void
+    typealias CheckRole = (AXUIElement, @escaping (Bool) -> Void) -> Void
     typealias FetchTitles = ([AXUIElement], @escaping ([AXUIElement: String]) -> Void) -> Void
 
     private final class TitleBatch {
         var elements = Set<AXUIElement>()
     }
 
+    // Keep creation events for reconciliation, but only display a candidate
+    // after its role has been checked. A full scan or close invalidates it.
+    private final class Opening {
+        let window: Window
+        var supported = false
+        init(_ window: Window) { self.window = window }
+    }
+
     private final class Entry {
         var app: Application
         var windows: [Window] = []
-        var opening: [Window] = []
+        var opening: [Opening] = []
         var reading = false
         var pending = false
         var stale = false
@@ -33,6 +42,7 @@ final class WindowMonitor {
     private let reads = OperationQueue()
     private let titleReads = OperationQueue()
     private let subscriptions = DispatchQueue(label: "PaneDock.observers", qos: .utility)
+    private let checkRole: CheckRole?
     private let fetch: Fetch?
     private let fetchTitles: FetchTitles?
     private var entries: [pid_t: Entry] = [:]
@@ -45,7 +55,8 @@ final class WindowMonitor {
         self.init(fetchTitles: nil, fetch: fetch)
     }
 
-    init(fetchTitles: FetchTitles?, fetch: Fetch?) {
+    init(fetchTitles: FetchTitles? = nil, checkRole: CheckRole? = nil, fetch: Fetch?) {
+        self.checkRole = checkRole
         self.fetch = fetch
         self.fetchTitles = fetchTitles
         reads.maxConcurrentOperationCount = 4
@@ -76,20 +87,40 @@ final class WindowMonitor {
             entry.app.bundleID != "com.apple.Spotlight", !CFEqual(element, AXUIElementCreateApplication(pid)),
             !entry.windows.contains(where: { CFEqual($0.element, element) })
         {
-            guard !entry.opening.contains(where: { CFEqual($0.element, element) }) else { return }
-            // The owner can be busy drawing the window and unable to answer AX yet.
-            // Show its app icon immediately, but never treat it as a verified frame.
+            guard !entry.opening.contains(where: { CFEqual($0.window.element, element) }) else { return }
             let name = entry.app.name
-            entry.opening.append(
+            let candidate = Opening(
                 Window(
                     pid: pid, element: element, appName: name, title: name, minimized: false, focused: false,
                     isOpening: true))
-            publish()
+            entry.opening.append(candidate)
+            verify(candidate)
             // Focus often starts a read just before the creation notification.
             // Only repeat that read if it missed the new window.
             if entry.reading { return }
         }
         query(entry)
+    }
+
+    // A browser popup can emit the same creation event as a real window.
+    // Read only the new element's subrole without waiting on sibling titles.
+    private func verify(_ candidate: Opening) {
+        let element = candidate.window.element
+        let finish: (Bool) -> Void = { [weak self, weak candidate] supported in
+            guard supported, let candidate else { return }
+            candidate.supported = true
+            self?.publish()
+        }
+        if let checkRole {
+            checkRole(element, finish)
+            return
+        }
+        reads.addOperation { [weak candidate] in
+            guard candidate != nil else { return }
+            AXUIElementSetMessagingTimeout(element, 0.18)
+            let supported = Windows.supportsRole(Windows.attribute(kAXSubroleAttribute, of: element) as? String)
+            DispatchQueue.main.async { finish(supported) }
+        }
     }
 
     // Some browsers and terminals update their titles continuously. Coalesce only
@@ -157,7 +188,7 @@ final class WindowMonitor {
 
     func destroyed(_ element: AXUIElement, pid: pid_t) {
         guard let entry = entries[pid] else { return }
-        if let index = entry.opening.firstIndex(where: { CFEqual($0.element, element) }) {
+        if let index = entry.opening.firstIndex(where: { CFEqual($0.window.element, element) }) {
             entry.opening.remove(at: index)
         } else if let index = entry.windows.firstIndex(where: { CFEqual($0.element, element) }) {
             entry.windows.remove(at: index)
@@ -197,7 +228,7 @@ final class WindowMonitor {
         }
         entry.reading = true
         let app = entry.app
-        let checking = entry.opening
+        let checking = entry.opening.map(\.window)
         let completion: ([Window]?) -> Void = { [weak self, weak entry] result in
             guard let self, let entry, self.entries[app.pid] === entry else { return }
             entry.reading = false
@@ -210,8 +241,8 @@ final class WindowMonitor {
                 // A read started after creation is authoritative even when it fails.
                 // Keep later arrivals only if this read did not already find them.
                 entry.opening.removeAll { candidate in
-                    checking.contains(where: { $0.matches(candidate) })
-                        || entry.windows.contains(where: { $0.matches(candidate) })
+                    checking.contains(where: { $0.matches(candidate.window) })
+                        || entry.windows.contains(where: { $0.matches(candidate.window) })
                 }
                 self.publish()
             }
@@ -269,7 +300,8 @@ final class WindowMonitor {
             self.onChange?(
                 self.order.flatMap { pid -> [Window] in
                     guard let entry = self.entries[pid] else { return [] }
-                    return entry.opening.isEmpty ? entry.windows : entry.windows + entry.opening
+                    guard !entry.opening.isEmpty else { return entry.windows }
+                    return entry.windows + entry.opening.compactMap { $0.supported ? $0.window : nil }
                 }, changed)
         }
     }
