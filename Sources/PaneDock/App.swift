@@ -161,7 +161,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             monitor.titleChanged(element, pid: pid)
             return
         }
-        monitor.refresh(pid)
+        monitor.refresh(pid, created: notification == kAXWindowCreatedNotification ? element : nil)
     }
 
     private func deferResize() {
@@ -372,7 +372,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 app.isHidden
                 ? nil
                 : Application(
-                    pid: pid, name: app.localizedName ?? "Window", active: app.isActive)
+                    pid: pid, name: app.localizedName ?? "Window", active: app.isActive,
+                    bundleID: app.bundleIdentifier)
             if launchDates[pid] == nil { launchDates[pid] = app.launchDate ?? .distantPast }
             if bundleIDs[pid] != app.bundleIdentifier {
                 bundleIDs[pid] = app.bundleIdentifier
@@ -405,7 +406,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             || !windows.elementsEqual(
                 next,
                 by: { a, b in
-                    a.matches(b) && a.title == b.title && a.focused == b.focused && a.minimized == b.minimized
+                    a.matches(b) && a.title == b.title && a.focused == b.focused
+                        && a.minimized == b.minimized && a.isOpening == b.isOpening
                 })
         {
             if !windows.elementsEqual(next, by: { $0.matches($1) }) { arrangement = nil }

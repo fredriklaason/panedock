@@ -1,18 +1,25 @@
 import AppKit
 
 // The cache and all completions run on main. AX calls run independently off
-// main, with at most one read and one pending refresh per process.
+// main, with at most one full read and one pending refresh per process.
 final class WindowMonitor {
     typealias Fetch = (Application, @escaping ([Window]?) -> Void) -> Void
+    typealias FetchTitles = ([AXUIElement], @escaping ([AXUIElement: String]) -> Void) -> Void
+
+    private final class TitleBatch {
+        var elements = Set<AXUIElement>()
+    }
+
     private final class Entry {
         var app: Application
         var windows: [Window] = []
+        var opening: [Window] = []
         var reading = false
         var pending = false
         var stale = false
         var subscribing = false
         var retries = 0
-        var titleUpdate: DispatchWorkItem?
+        var titles: TitleBatch?
         var observer: AXObserver?
         init(_ app: Application) { self.app = app }
 
@@ -24,22 +31,32 @@ final class WindowMonitor {
     }
 
     private let reads = OperationQueue()
+    private let titleReads = OperationQueue()
     private let subscriptions = DispatchQueue(label: "PaneDock.observers", qos: .utility)
     private let fetch: Fetch?
+    private let fetchTitles: FetchTitles?
     private var entries: [pid_t: Entry] = [:]
     private var order: [pid_t] = []
     private var fresh = Set<pid_t>()
     private var scheduled = false
     var onChange: (([Window], Set<pid_t>) -> Void)?
 
-    init(fetch: Fetch? = nil) {
+    convenience init(fetch: Fetch? = nil) {
+        self.init(fetchTitles: nil, fetch: fetch)
+    }
+
+    init(fetchTitles: FetchTitles?, fetch: Fetch?) {
         self.fetch = fetch
+        self.fetchTitles = fetchTitles
         reads.maxConcurrentOperationCount = 4
         reads.qualityOfService = .userInitiated
+        titleReads.maxConcurrentOperationCount = 2
+        titleReads.qualityOfService = .utility
     }
 
     func stop() {
         reads.cancelAllOperations()
+        titleReads.cancelAllOperations()
         order.removeAll()
         entries.removeAll()
         fresh.removeAll()
@@ -50,29 +67,105 @@ final class WindowMonitor {
     }
 
     // AX already identifies the owner. Never enumerate running apps for a window event.
-    func refresh(_ pid: pid_t) {
-        if let entry = entries[pid] { query(entry) }
+    func refresh(_ pid: pid_t, created element: AXUIElement? = nil) {
+        guard let entry = entries[pid] else { return }
+        // Finder sends window creation events for Quick Look animation panels.
+        // Spotlight and Siri do the same for the system Apps grid. Wait for the
+        // normal role check in these apps so transient panels never become tiles.
+        if let element, entry.app.bundleID != "com.apple.finder", entry.app.bundleID != "com.apple.campo",
+            entry.app.bundleID != "com.apple.Spotlight", !CFEqual(element, AXUIElementCreateApplication(pid)),
+            !entry.windows.contains(where: { CFEqual($0.element, element) })
+        {
+            guard !entry.opening.contains(where: { CFEqual($0.element, element) }) else { return }
+            // The owner can be busy drawing the window and unable to answer AX yet.
+            // Show its app icon immediately, but never treat it as a verified frame.
+            let name = entry.app.name
+            entry.opening.append(
+                Window(
+                    pid: pid, element: element, appName: name, title: name, minimized: false, focused: false,
+                    isOpening: true))
+            publish()
+            // Focus often starts a read just before the creation notification.
+            // Only repeat that read if it missed the new window.
+            if entry.reading { return }
+        }
+        query(entry)
     }
 
     // Some browsers and terminals update their titles continuously. Coalesce only
     // this kind of event. A real window change also picks up the latest title.
     func titleChanged(_ element: AXUIElement, pid: pid_t) {
-        guard let entry = entries[pid], entry.titleUpdate == nil,
-            entry.windows.contains(where: { CFEqual($0.element, element) })
+        guard let entry = entries[pid], entry.titles?.elements.contains(element) != true,
+            let window = entry.windows.first(where: { CFEqual($0.element, element) })
         else { return }
-        let work = DispatchWorkItem { [weak self, weak entry] in
-            guard let self, let entry, self.entries[pid] === entry else { return }
-            self.query(entry)
+        if entry.titles == nil {
+            entry.titles = TitleBatch()
+            scheduleTitles(entry)
         }
-        entry.titleUpdate = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
+        // Use the cached AX element, which already has a short messaging timeout.
+        entry.titles?.elements.insert(window.element)
+    }
+
+    // Dropping the batch on a full refresh invalidates the timer and any late result.
+    private func scheduleTitles(_ entry: Entry) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+            [weak self, weak entry, weak batch = entry.titles] in
+            guard let self, let entry, let batch else { return }
+            if entry.reading {
+                self.scheduleTitles(entry)
+            } else {
+                self.readTitles(batch, for: entry)
+            }
+        }
+    }
+
+    private func readTitles(_ batch: TitleBatch, for entry: Entry) {
+        let elements = Array(batch.elements)
+        batch.elements.removeAll()
+        let finish: ([AXUIElement: String]) -> Void = { [weak self, weak entry, weak batch] values in
+            guard let self, let entry, let batch, entry.titles === batch else { return }
+            for i in entry.windows.indices {
+                let window = entry.windows[i]
+                guard let value = values[window.element] else { continue }
+                let title = Windows.title(value, fallback: window.appName)
+                if title != window.title {
+                    entry.windows[i].title = title
+                    self.publish()
+                }
+            }
+            // Notifications arriving during the read belong to the next batch.
+            if batch.elements.isEmpty {
+                entry.titles = nil
+            } else {
+                self.scheduleTitles(entry)
+            }
+        }
+        if let fetchTitles {
+            fetchTitles(elements, finish)
+            return
+        }
+        // Slow title providers must not occupy workers needed for opens and closes.
+        titleReads.addOperation { [weak batch] in
+            var values: [AXUIElement: String] = [:]
+            for element in elements {
+                guard batch != nil else { return }
+                values[element] = Windows.readTitle(element)
+            }
+            DispatchQueue.main.async { [values] in finish(values) }
+        }
     }
 
     func destroyed(_ element: AXUIElement, pid: pid_t) {
-        guard let entry = entries[pid],
-            let index = entry.windows.firstIndex(where: { CFEqual($0.element, element) })
-        else { return }
-        entry.windows.remove(at: index)
+        guard let entry = entries[pid] else { return }
+        if let index = entry.opening.firstIndex(where: { CFEqual($0.element, element) }) {
+            entry.opening.remove(at: index)
+        } else if let index = entry.windows.firstIndex(where: { CFEqual($0.element, element) }) {
+            entry.windows.remove(at: index)
+        } else {
+            return
+        }
+        entry.titles?.elements.remove(element)
+        if entry.windows.isEmpty { entry.titles = nil }
         // Discard any result that was already in flight at destruction time.
         if entry.reading {
             entry.stale = true
@@ -97,14 +190,14 @@ final class WindowMonitor {
     }
 
     private func query(_ entry: Entry) {
-        entry.titleUpdate?.cancel()
-        entry.titleUpdate = nil
+        entry.titles = nil
         guard !entry.reading else {
             entry.pending = true
             return
         }
         entry.reading = true
         let app = entry.app
+        let checking = entry.opening
         let completion: ([Window]?) -> Void = { [weak self, weak entry] result in
             guard let self, let entry, self.entries[app.pid] === entry else { return }
             entry.reading = false
@@ -113,8 +206,17 @@ final class WindowMonitor {
                 self.fresh.insert(app.pid)
                 self.publish()
             }
+            if !entry.opening.isEmpty && !entry.stale {
+                // A read started after creation is authoritative even when it fails.
+                // Keep later arrivals only if this read did not already find them.
+                entry.opening.removeAll { candidate in
+                    checking.contains(where: { $0.matches(candidate) })
+                        || entry.windows.contains(where: { $0.matches(candidate) })
+                }
+                self.publish()
+            }
             entry.stale = false
-            if entry.pending {
+            if entry.pending || !entry.opening.isEmpty {
                 entry.pending = false
                 self.query(entry)
             }
@@ -164,7 +266,11 @@ final class WindowMonitor {
             self.scheduled = false
             let changed = self.fresh
             self.fresh.removeAll()
-            self.onChange?(self.order.flatMap { self.entries[$0]?.windows ?? [] }, changed)
+            self.onChange?(
+                self.order.flatMap { pid -> [Window] in
+                    guard let entry = self.entries[pid] else { return [] }
+                    return entry.opening.isEmpty ? entry.windows : entry.windows + entry.opening
+                }, changed)
         }
     }
     private static func watch(_ pid: pid_t) -> AXObserver? {

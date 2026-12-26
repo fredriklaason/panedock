@@ -4,10 +4,11 @@ struct Window {
     let pid: pid_t
     let element: AXUIElement
     let appName: String
-    let title: String
+    var title: String
     let minimized: Bool
     let focused: Bool
     var standardFrame: CGRect? = nil
+    var isOpening = false
 
     func matches(_ other: Window) -> Bool {
         pid == other.pid && CFEqual(element, other.element)
@@ -18,9 +19,19 @@ struct Application {
     let pid: pid_t
     let name: String
     let active: Bool
+    var bundleID: String?
 }
 
 enum Windows {
+    static func title(_ value: String, fallback: String) -> String {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? fallback : trimmed
+    }
+
+    static func readTitle(_ element: AXUIElement) -> String? {
+        attribute(kAXTitleAttribute, of: element) as? String
+    }
+
     static func attribute(_ key: String, of element: AXUIElement) -> CFTypeRef? {
         var result: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, key as CFString, &result) == .success else { return nil }
@@ -72,10 +83,9 @@ enum Windows {
                 let role = fields[0] as? String,
                 role == kAXStandardWindowSubrole || role == kAXDialogSubrole
             else { return nil }
-            let title = (fields[1] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             return Window(
                 pid: app.pid, element: element, appName: app.name,
-                title: title.isEmpty ? app.name : title,
+                title: title(fields[1] as? String ?? "", fallback: app.name),
                 minimized: fields[2] as? Bool ?? false,
                 focused: focused.map { CFEqual($0, element) } ?? false,
                 standardFrame: standardFrame(fields, role: role))
@@ -101,13 +111,24 @@ enum Windows {
         return result
     }
 
+    private static func isLive(_ window: Window, in root: AXUIElement) -> Bool {
+        guard let live = attribute(kAXWindowsAttribute, of: root) as? [AXUIElement],
+            live.contains(where: { CFEqual($0, window.element) })
+        else { return false }
+        // A click can beat discovery. Apply the same role check before acting on
+        // a provisional button, including one whose menu was left open.
+        guard window.isOpening else { return true }
+        AXUIElementSetMessagingTimeout(window.element, 0.18)
+        let role = attribute(kAXSubroleAttribute, of: window.element) as? String
+        return role == kAXStandardWindowSubrole || role == kAXDialogSubrole
+    }
+
     // Use the window's own close button so the owning app can ask to save.
     // Never fall back to a keystroke or quitting when a window has gone away.
     static func close(_ window: Window) -> Bool {
         let root = AXUIElementCreateApplication(window.pid)
         AXUIElementSetMessagingTimeout(root, 0.35)
-        guard let live = attribute(kAXWindowsAttribute, of: root) as? [AXUIElement],
-            live.contains(where: { CFEqual($0, window.element) }),
+        guard isLive(window, in: root),
             let value = attribute(kAXCloseButtonAttribute, of: window.element),
             CFGetTypeID(value) == AXUIElementGetTypeID()
         else { return false }
@@ -122,9 +143,7 @@ enum Windows {
         let root = AXUIElementCreateApplication(window.pid)
         AXUIElementSetMessagingTimeout(root, 0.35)
         let target = window.element
-        guard let windows = attribute(kAXWindowsAttribute, of: root) as? [AXUIElement],
-            windows.contains(where: { CFEqual($0, target) })
-        else { return false }
+        guard isLive(window, in: root) else { return false }
 
         if attribute(kAXMinimizedAttribute, of: target) as? Bool == true {
             guard

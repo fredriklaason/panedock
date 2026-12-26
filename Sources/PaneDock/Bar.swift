@@ -173,11 +173,17 @@ private final class Tile: NSButton {
     }
 
     func update(_ window: Window, compact: Bool, badge: Int?, icon: NSImage?, style: BarStyle) {
-        if let item, item.matches(window), item.title == window.title, item.appName == window.appName,
+        if let item, item.matches(window), item.appName == window.appName,
             item.focused == window.focused, item.minimized == window.minimized,
-            self.compact == compact, self.badge == badge, self.style == style
+            self.compact == compact, self.badge == badge, self.style == style, self.icon === icon
         {
-            return
+            if item.title == window.title { return }
+            if compact {
+                // The title only appears in the hover label and accessibility text.
+                self.item = window
+                hint = HoverText(window: window, number: badge)
+                return
+            }
         }
         self.style = style
         item = window
@@ -626,9 +632,17 @@ final class Bar {
             let box = NSRect(x: x + 1, y: 7, width: layout.width - 2, height: style.tileHeight)
             if tile.frame != box { tile.frame = box }
             let badge = counts[keys[index]]! > 1 ? numbers[index] : nil
-            if icons[item.pid] == nil {
-                icons[item.pid] =
+            if icons[item.pid]?.size.width != style.icon {
+                let source: NSImage? =
                     NSRunningApplication(processIdentifier: item.pid)?.icon ?? NSApp.applicationIconImage
+                // Let AppKit cache a representation at each display scale. Drawing
+                // the original system icon on every hover re-enters IconServices.
+                let size = NSSize(width: style.icon, height: style.icon)
+                icons[item.pid] = NSImage(size: size, flipped: false) { bounds in
+                    guard let source else { return false }
+                    source.draw(in: bounds, from: .zero, operation: .sourceOver, fraction: 1)
+                    return true
+                }
             }
             tile.bar = self
             tile.slot = IconSlot(window: item, bundleIDs: bundleIDs)

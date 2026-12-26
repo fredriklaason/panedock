@@ -40,6 +40,130 @@ final class ResponsivenessTests: XCTestCase {
         XCTAssertNotNil(requests[slow.pid])
     }
 
+    @MainActor func testSystemPanelCreationWaitsForVerificationWithoutHidingRealWindows() async {
+        for id in ["com.apple.finder", "com.apple.campo", "com.apple.Spotlight"] {
+            let app = Application(pid: fast.pid, name: "Localized app", active: true, bundleID: id)
+            let element = AXUIElementCreateSystemWide()
+            var requests: [([Window]?) -> Void] = []
+            let monitor = WindowMonitor { _, finish in requests.append(finish) }
+            defer { monitor.stop() }
+            let initial = expectation(description: "initial scan")
+            let panel = expectation(description: "panel filtered by regular window scan")
+            let opened = expectation(description: "real window shown")
+            monitor.onChange = { windows, fresh in
+                XCTAssertFalse(fresh.isEmpty, "A transient panel changed the bar before verification")
+                XCTAssertFalse(windows.contains(where: \.isOpening))
+                switch requests.count {
+                case 1: initial.fulfill()
+                case 2:
+                    XCTAssertTrue(windows.isEmpty)
+                    if !fresh.isEmpty { panel.fulfill() }
+                case 3:
+                    XCTAssertEqual(windows.map(\.title), ["Folder"])
+                    opened.fulfill()
+                default: XCTFail("Unexpected scan")
+                }
+            }
+            monitor.scan([app], full: true, changed: [])
+            requests[0]([])
+            await fulfillment(of: [initial], timeout: 1)
+            monitor.refresh(app.pid, created: element)
+            // Allow any optimistic publication to run before returning the AX result.
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+            requests[1]([])
+            await fulfillment(of: [panel], timeout: 1)
+            monitor.refresh(app.pid, created: element)
+            requests[2]([
+                Window(
+                    pid: app.pid, element: element, appName: app.name, title: "Folder",
+                    minimized: false, focused: true)
+            ])
+            await fulfillment(of: [opened], timeout: 1)
+        }
+    }
+
+    @MainActor func testCreationAppearsDuringFocusReadAndReusesItsResult() async {
+        let element = AXUIElementCreateSystemWide()
+        let item = Window(
+            pid: fast.pid, element: element, appName: fast.name,
+            title: "Document", minimized: false, focused: true)
+        var requests: [([Window]?) -> Void] = []
+        let monitor = WindowMonitor { _, finish in requests.append(finish) }
+        defer { monitor.stop() }
+        let visible = expectation(description: "app icon appears before AX answers")
+        let updated = expectation(description: "confirmed window replaces placeholder")
+        monitor.onChange = { windows, fresh in
+            XCTAssertEqual(windows.count, 1)
+            XCTAssertTrue(windows.first?.matches(item) == true)
+            if fresh.isEmpty {
+                XCTAssertEqual(windows.first?.title, self.fast.name)
+                XCTAssertNil(windows.first?.standardFrame)
+                XCTAssertEqual(windows.first?.isOpening, true)
+                visible.fulfill()
+            } else {
+                XCTAssertEqual(windows.first?.title, "Document")
+                XCTAssertEqual(windows.first?.isOpening, false)
+                XCTAssertEqual(windows.first?.focused, true)
+                updated.fulfill()
+            }
+        }
+        monitor.scan([fast], full: true, changed: [])
+        monitor.refresh(fast.pid, created: element)
+        await fulfillment(of: [visible], timeout: 1)
+        requests.first?([item])
+        await fulfillment(of: [updated], timeout: 1)
+        XCTAssertEqual(requests.count, 1)
+    }
+
+    @MainActor func testUnconfirmedCreationGetsOneVerificationAndRollsBackOnFailure() async {
+        let element = AXUIElementCreateSystemWide()
+        var requests: [([Window]?) -> Void] = []
+        let monitor = WindowMonitor { _, finish in requests.append(finish) }
+        defer { monitor.stop() }
+        let visible = expectation(description: "older snapshot does not hide the opening window")
+        let removed = expectation(description: "failed verification drops placeholder")
+        monitor.onChange = { windows, _ in
+            if windows.isEmpty {
+                removed.fulfill()
+            } else {
+                XCTAssertEqual(windows.count, 1)
+                visible.fulfill()
+            }
+        }
+        monitor.scan([fast], full: true, changed: [])
+        monitor.refresh(fast.pid, created: element)
+        monitor.refresh(fast.pid, created: element)
+        requests.first?([])
+        await fulfillment(of: [visible], timeout: 1)
+        XCTAssertEqual(requests.count, 2)
+        requests.last?(nil)
+        await fulfillment(of: [removed], timeout: 1)
+        XCTAssertEqual(requests.count, 2)
+    }
+
+    @MainActor func testClosingPendingWindowIgnoresLateConfirmation() async {
+        let item = Window(
+            pid: fast.pid, element: AXUIElementCreateSystemWide(), appName: fast.name,
+            title: "Short lived", minimized: false, focused: false)
+        var requests: [([Window]?) -> Void] = []
+        let monitor = WindowMonitor { _, finish in requests.append(finish) }
+        defer { monitor.stop() }
+        let drained = expectation(description: "closed before first frame")
+        monitor.onChange = { windows, fresh in
+            XCTAssertTrue(windows.isEmpty)
+            if !fresh.isEmpty { drained.fulfill() }
+        }
+        monitor.scan([fast], full: true, changed: [])
+        monitor.refresh(fast.pid, created: item.element)
+        monitor.destroyed(item.element, pid: fast.pid)
+        requests.first?([item])
+        requests.last?([])
+        await fulfillment(of: [drained], timeout: 1)
+        XCTAssertEqual(requests.count, 2)
+    }
+
     @MainActor func testEventBurstQueuesOnlyOneFollowupForSameApp() {
         var requests: [([Window]?) -> Void] = []
         let monitor = WindowMonitor { _, finish in requests.append(finish) }
@@ -53,27 +177,84 @@ final class ResponsivenessTests: XCTestCase {
         XCTAssertEqual(requests.count, 2)
     }
 
-    @MainActor func testTitleBurstsWaitButWindowEventsBypassTheDelay() async throws {
-        let item = Window(
-            pid: fast.pid, element: AXUIElementCreateApplication(fast.pid), appName: fast.name,
-            title: "Test", minimized: false, focused: true)
-        var requests: [pid_t] = []
-        let monitor = WindowMonitor { app, finish in
-            requests.append(app.pid)
-            finish(app.active ? [item] : [])
+    @MainActor func testTitleBurstsOnlyReadChangedWindowsAndPreserveFocus() async {
+        let elements = [
+            AXUIElementCreateApplication(fast.pid), AXUIElementCreateSystemWide(),
+            AXUIElementCreateApplication(1),
+        ]
+        let items = elements.map {
+            Window(
+                pid: fast.pid, element: $0, appName: fast.name, title: "Test", minimized: false,
+                focused: CFEqual($0, elements[0]))
         }
+        let updated = expectation(description: "only changed titles published")
+        var requests: [pid_t] = []
+        var batches = 0
+        let monitor = WindowMonitor(
+            fetchTitles: { targets, finish in
+                batches += 1
+                XCTAssertEqual(Set(targets), Set(elements.prefix(2)))
+                XCTAssertEqual(targets.count, 2)
+                finish([elements[0]: " First  ", elements[1]: "  "])
+            },
+            fetch: { app, finish in
+                requests.append(app.pid)
+                finish(app.active ? items : [])
+            })
         defer { monitor.stop() }
+        monitor.onChange = { windows, fresh in
+            guard fresh.isEmpty else { return }
+            XCTAssertEqual(windows.map(\.title), ["First", self.fast.name, "Test"])
+            XCTAssertEqual(windows.map(\.focused), [true, false, false])
+            updated.fulfill()
+        }
         monitor.scan([slow, fast], full: true, changed: [])
         requests.removeAll()
-        for _ in 0..<200 { monitor.titleChanged(item.element, pid: fast.pid) }
-        XCTAssertTrue(requests.isEmpty)
+        monitor.titleChanged(elements[2], pid: fast.pid)
         monitor.refresh(fast.pid)
         XCTAssertEqual(requests, [fast.pid])
-        for _ in 0..<200 { monitor.titleChanged(item.element, pid: fast.pid) }
-        monitor.titleChanged(item.element, pid: slow.pid)
+        let start = ContinuousClock.now
+        for _ in 0..<200 {
+            monitor.titleChanged(elements[0], pid: fast.pid)
+            monitor.titleChanged(elements[1], pid: fast.pid)
+            monitor.titleChanged(elements[2], pid: slow.pid)
+        }
+        XCTAssertEqual(batches, 0)
+        await fulfillment(of: [updated], timeout: 5)
+        XCTAssertGreaterThanOrEqual(start.duration(to: .now), .milliseconds(2900))
+        XCTAssertEqual(batches, 1)
         XCTAssertEqual(requests, [fast.pid])
-        try await Task.sleep(for: .milliseconds(1200))
-        XCTAssertEqual(requests, [fast.pid, fast.pid])
+    }
+
+    @MainActor func testDelayedTitlesCannotUndoRefreshOrResurrectClosedWindow() async {
+        let a = AXUIElementCreateApplication(fast.pid)
+        let b = AXUIElementCreateSystemWide()
+        var items = [a, b].map {
+            Window(
+                pid: fast.pid, element: $0, appName: fast.name, title: "Old", minimized: false, focused: false)
+        }
+        let reading = expectation(description: "title read started")
+        let updated = expectation(description: "newer snapshot published")
+        var respond: (([AXUIElement: String]) -> Void)?
+        let monitor = WindowMonitor(
+            fetchTitles: { _, finish in
+                respond = finish
+                reading.fulfill()
+            }, fetch: { _, finish in finish(items) })
+        defer { monitor.stop() }
+        monitor.scan([fast], full: true, changed: [])
+        monitor.titleChanged(a, pid: fast.pid)
+        monitor.titleChanged(b, pid: fast.pid)
+        await fulfillment(of: [reading], timeout: 5)
+        monitor.onChange = { windows, _ in
+            XCTAssertEqual(windows.map(\.title), ["New"])
+            updated.fulfill()
+        }
+        items[0].title = "New"
+        monitor.refresh(fast.pid)
+        monitor.destroyed(b, pid: fast.pid)
+        respond?([a: "Stale", b: "Closed"])
+        await fulfillment(of: [updated], timeout: 1)
     }
 
     func testMenusStayAboveTheBarAndClampToTheirOwnDisplay() {

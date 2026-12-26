@@ -116,6 +116,33 @@ final class ActionsTests: XCTestCase {
         XCTAssertTrue(selected.first?.matches(first) == true)
     }
 
+    @MainActor func testCompactTitleUpdatesAccessibilityWithoutRedrawingTheIcon() throws {
+        _ = NSApplication.shared
+        let bar = Bar()
+        defer { bar.hide() }
+        var item = Window(
+            pid: getpid(), element: AXUIElementCreateApplication(getpid()),
+            appName: "Example", title: "First", minimized: false, focused: true)
+        let screen = try XCTUnwrap(NSScreen.screens.first)
+        bar.display([item], screen: screen, compact: true)
+        let panel = try visibleBar()
+        let button = try XCTUnwrap(panel.contentView?.subviews.compactMap { $0 as? NSButton }.first)
+        panel.displayIfNeeded()
+        CATransaction.flush()
+        XCTAssertFalse(try XCTUnwrap(button.layer).needsDisplay())
+        item.title = "Renamed"
+        bar.display([item], screen: screen, compact: true)
+        XCTAssertEqual(button.accessibilityLabel(), "Example — Renamed")
+        XCTAssertFalse(try XCTUnwrap(button.layer).needsDisplay())
+        bar.display([item], screen: screen, compact: false)
+        panel.displayIfNeeded()
+        CATransaction.flush()
+        XCTAssertFalse(try XCTUnwrap(button.layer).needsDisplay())
+        item.title = "Renamed again"
+        bar.display([item], screen: screen, compact: false)
+        XCTAssertTrue(try XCTUnwrap(button.layer).needsDisplay())
+    }
+
     @MainActor func testHoverShowsFullTitleAndDismissesWhenBarCloses() async throws {
         _ = NSApplication.shared
         let bar = Bar()

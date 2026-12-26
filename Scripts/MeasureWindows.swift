@@ -3,13 +3,21 @@ import AppKit
 // Run alongside PaneDock on a quiet desktop with room for an additional tile.
 // The probe samples only window metadata. No Accessibility permission required.
 func now() -> Double { ProcessInfo.processInfo.systemUptime * 1000 }
+let many = CommandLine.arguments.dropFirst().first == "--many"
+class Sibling: NSWindow {
+    override func accessibilityTitle() -> String? {
+        // Simulate older windows whose Accessibility providers take 4 ms each.
+        Thread.sleep(forTimeInterval: 0.004)
+        return super.accessibilityTitle()
+    }
+}
 func snapshot() -> (width: Int, visible: Bool) {
     var width = 0
-    var visible = false
+    var visible = 0
     let list = CGWindowListCopyWindowInfo(.optionOnScreenOnly, 0) as! [[String: Any]]
     for w in list {
         if w["kCGWindowOwnerPID"] as? Int32 == getpid(), w["kCGWindowLayer"] as? Int == 0 {
-            visible = true
+            visible += 1
         }
         if w["kCGWindowOwnerName"] as? String == "PaneDock", w["kCGWindowLayer"] as? Int == 3,
             let box = w["kCGWindowBounds"] as? [String: NSNumber], let size = box["Width"]
@@ -17,7 +25,7 @@ func snapshot() -> (width: Int, visible: Bool) {
             width = max(width, size.intValue)
         }
     }
-    return (width, visible)
+    return (width, visible > (many ? 4 : 0))
 }
 func report(_ label: String, _ times: [Double]) {
     let v = times.sorted()
@@ -28,8 +36,7 @@ func report(_ label: String, _ times: [Double]) {
 }
 
 let app = NSApplication.shared
-let base = snapshot().width
-guard base > 0 else { fatalError("Run PaneDock first") }
+var base = 0
 let trials = 30
 var opened = [Double]()
 var closed = [Double]()
@@ -103,5 +110,21 @@ var window: NSWindow?
     }
 }
 app.setActivationPolicy(.regular)
-DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { step() }
+var siblings: [NSWindow] = []
+if many {
+    for index in 1...4 {
+        let w = Sibling(
+            contentRect: NSRect(x: 120, y: 200, width: 280, height: 140),
+            styleMask: [.closable, .titled, .resizable], backing: .buffered, defer: false)
+        w.title = "Existing window \(index)"
+        w.animationBehavior = .none
+        w.orderBack(nil)
+        siblings.append(w)
+    }
+}
+DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+    base = snapshot().width
+    guard base > 0 else { fatalError("Run PaneDock first") }
+    step()
+}
 app.run()
