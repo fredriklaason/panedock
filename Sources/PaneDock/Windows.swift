@@ -1,0 +1,153 @@
+import AppKit
+
+struct Window {
+    let pid: pid_t
+    let element: AXUIElement
+    let appName: String
+    let title: String
+    let minimized: Bool
+    let focused: Bool
+    var standardFrame: CGRect? = nil
+
+    func matches(_ other: Window) -> Bool {
+        pid == other.pid && CFEqual(element, other.element)
+    }
+}
+
+struct Application {
+    let pid: pid_t
+    let name: String
+    let active: Bool
+}
+
+enum Windows {
+    static func attribute(_ key: String, of element: AXUIElement) -> CFTypeRef? {
+        var result: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, key as CFString, &result) == .success else { return nil }
+        return result
+    }
+
+    private static func standardFrame(_ fields: [Any], role: String) -> CGRect? {
+        guard role == kAXStandardWindowSubrole, fields[5] as? Bool != true,
+            CFGetTypeID(fields[3] as CFTypeRef) == AXValueGetTypeID(),
+            CFGetTypeID(fields[4] as CFTypeRef) == AXValueGetTypeID()
+        else { return nil }
+        var position = CGPoint.zero
+        var size = CGSize.zero
+        guard AXValueGetValue(fields[3] as! AXValue, .cgPoint, &position),
+            AXValueGetValue(fields[4] as! AXValue, .cgSize, &size)
+        else { return nil }
+        return CGRect(origin: position, size: size)
+    }
+
+    static func read(_ app: Application) -> [Window]? {
+        let root = AXUIElementCreateApplication(app.pid)
+        AXUIElementSetMessagingTimeout(root, 0.18)
+        let elements: [AXUIElement]
+        let focused: CFTypeRef?
+        var attributes: CFArray?
+        if app.active,
+            AXUIElementCopyMultipleAttributeValues(
+                root, [kAXWindowsAttribute, kAXFocusedWindowAttribute] as CFArray, [], &attributes) == .success,
+            let result = attributes as? [Any], result.count == 2, let list = result[0] as? [AXUIElement]
+        {
+            elements = list
+            focused = result[1] as CFTypeRef
+        } else {
+            // Some AX providers only support individual attribute reads.
+            guard let list = attribute(kAXWindowsAttribute, of: root) as? [AXUIElement] else { return nil }
+            elements = list
+            focused = app.active ? attribute(kAXFocusedWindowAttribute, of: root) : nil
+        }
+        let keys =
+            [
+                kAXSubroleAttribute, kAXTitleAttribute, kAXMinimizedAttribute, kAXPositionAttribute,
+                kAXSizeAttribute, "AXFullScreen",
+            ] as CFArray
+        return elements.compactMap { element in
+            AXUIElementSetMessagingTimeout(element, 0.18)
+            var values: CFArray?
+            guard AXUIElementCopyMultipleAttributeValues(element, keys, [], &values) == .success,
+                let fields = values as? [Any], fields.count == 6,
+                let role = fields[0] as? String,
+                role == kAXStandardWindowSubrole || role == kAXDialogSubrole
+            else { return nil }
+            let title = (fields[1] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return Window(
+                pid: app.pid, element: element, appName: app.name,
+                title: title.isEmpty ? app.name : title,
+                minimized: fields[2] as? Bool ?? false,
+                focused: focused.map { CFEqual($0, element) } ?? false,
+                standardFrame: standardFrame(fields, role: role))
+        }
+    }
+
+    // AX lists often come back in front-to-back order. A click must not move its button.
+    static func ordered(_ fresh: [Window], after previous: [Window]) -> [Window] {
+        var live = Dictionary(fresh.map { ($0.element, $0) }, uniquingKeysWith: { first, _ in first })
+        var groups: [pid_t: [Window]] = [:]
+        var order: [pid_t] = []
+        func append(_ item: Window) {
+            if groups[item.pid] == nil { order.append(item.pid) }
+            groups[item.pid, default: []].append(item)
+        }
+        for old in previous {
+            if let item = live.removeValue(forKey: old.element) { append(item) }
+        }
+        for window in fresh {
+            if let item = live.removeValue(forKey: window.element) { append(item) }
+        }
+        let result = order.flatMap { groups[$0] ?? [] }
+        return result
+    }
+
+    // Use the window's own close button so the owning app can ask to save.
+    // Never fall back to a keystroke or quitting when a window has gone away.
+    static func close(_ window: Window) -> Bool {
+        let root = AXUIElementCreateApplication(window.pid)
+        AXUIElementSetMessagingTimeout(root, 0.35)
+        guard let live = attribute(kAXWindowsAttribute, of: root) as? [AXUIElement],
+            live.contains(where: { CFEqual($0, window.element) }),
+            let value = attribute(kAXCloseButtonAttribute, of: window.element),
+            CFGetTypeID(value) == AXUIElementGetTypeID()
+        else { return false }
+        let button = value as! AXUIElement
+        AXUIElementSetMessagingTimeout(button, 0.5)
+        return AXUIElementPerformAction(button, kAXPressAction as CFString) == .success
+    }
+
+    // Select the exact window *before* activating its owner. Activating first can
+    // also raise the previous main window. Never activate on a stale selection.
+    static func select(_ window: Window) -> Bool {
+        let root = AXUIElementCreateApplication(window.pid)
+        AXUIElementSetMessagingTimeout(root, 0.35)
+        let target = window.element
+        guard let windows = attribute(kAXWindowsAttribute, of: root) as? [AXUIElement],
+            windows.contains(where: { CFEqual($0, target) })
+        else { return false }
+
+        if attribute(kAXMinimizedAttribute, of: target) as? Bool == true {
+            guard
+                AXUIElementSetAttributeValue(target, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                    == .success
+            else { return false }
+        }
+        AXUIElementSetAttributeValue(target, kAXMainAttribute as CFString, kCFBooleanTrue)
+        let raised = AXUIElementPerformAction(target, kAXRaiseAction as CFString) == .success
+        AXUIElementSetAttributeValue(target, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        AXUIElementSetAttributeValue(root, kAXFocusedWindowAttribute as CFString, target)
+        // Some apps expose read-only focus attributes. Check the actual selection.
+        let main = attribute(kAXMainWindowAttribute, of: root)
+        let focused = attribute(kAXFocusedWindowAttribute, of: root)
+        let isMain = main.map { CFEqual($0, target) } ?? false
+        let isFocused = focused.map { CFEqual($0, target) } ?? false
+        // Default activation may front both a main window and a distinct key
+        // window. Skip activation if the app still reports a different one.
+        return raised && (isMain || isFocused) && (main == nil || isMain) && (focused == nil || isFocused)
+    }
+
+    static func activate(_ pid: pid_t) -> Bool {
+        guard let app = NSRunningApplication(processIdentifier: pid), !app.isHidden else { return false }
+        return app.isActive || app.activate(options: [])
+    }
+}

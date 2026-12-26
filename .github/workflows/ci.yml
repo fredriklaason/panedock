@@ -1,0 +1,35 @@
+name: macOS
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+      - name: Check package and app metadata
+        run: |
+          swift --version
+          plutil -lint Resources/Info.plist
+          for script in Scripts/*.sh; do bash -n "$script"; done
+      - name: Run tests
+        run: swift test
+      - name: Build and verify the app
+        env:
+          SIGN_IDENTITY: "-"
+        run: |
+          Scripts/build.sh
+          codesign --verify --strict --verbose dist/PaneDock.app

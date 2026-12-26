@@ -1,0 +1,152 @@
+import AppKit
+import XCTest
+
+@testable import PaneDock
+
+final class ActionsTests: XCTestCase {
+    @MainActor private func visibleBar() throws -> NSPanel {
+        try XCTUnwrap(
+            NSApp.windows.compactMap { $0 as? NSPanel }.first {
+                $0.isVisible && $0.level == .floating && $0.frame.height == 60
+            })
+    }
+
+    @MainActor func testRunningPinUpdatesWithoutWindowsOrReplacingButton() throws {
+        _ = NSApplication.shared
+        let bar = Bar()
+        defer { bar.hide() }
+        let pin = PinnedApp(id: "example", name: "Example", url: Bundle.main.bundleURL)
+        bar.display([], screen: try XCTUnwrap(NSScreen.screens.first), compact: true, pins: [pin])
+        let panel = try visibleBar()
+        let button = try XCTUnwrap(panel.contentView?.subviews.compactMap { $0 as? NSButton }.first)
+        let frame = button.frame
+        XCTAssertEqual(button.accessibilityLabel(), "Example")
+        bar.updateActivity(AppActivity(running: [pin.id]))
+        XCTAssertEqual(button.accessibilityLabel(), "Example — Running")
+        bar.updateActivity(AppActivity(running: [pin.id], active: pin.id))
+        XCTAssertEqual(button.accessibilityLabel(), "Example — Active")
+        bar.updateActivity(AppActivity(running: [pin.id, "other"], active: "other"))
+        XCTAssertEqual(button.accessibilityLabel(), "Example — Running")
+        bar.updateActivity(AppActivity())
+        XCTAssertEqual(button.accessibilityLabel(), "Example")
+        XCTAssertTrue(button.superview === panel.contentView)
+        XCTAssertEqual(button.frame, frame)
+    }
+
+    @MainActor func testIndividualWindowIndicatorsAndLastWindowClosing() throws {
+        _ = NSApplication.shared
+        let bar = Bar()
+        defer { bar.hide() }
+        let pin = PinnedApp(id: "example", name: "Example", url: Bundle.main.bundleURL)
+        let screen = try XCTUnwrap(NSScreen.screens.first)
+        bar.updateActivity(AppActivity(running: [pin.id], active: pin.id))
+        let windows = [
+            AXUIElementCreateApplication(getpid()), AXUIElementCreateSystemWide(),
+            AXUIElementCreateApplication(1),
+        ].enumerated().map { index, element in
+            Window(
+                pid: getpid(), element: element, appName: pin.name, title: "Test",
+                minimized: index == 2, focused: index == 1)
+        }
+        for compact in [true, false] {
+            bar.display(windows, screen: screen, compact: compact)
+            let panel = try visibleBar()
+            let buttons = try XCTUnwrap(panel.contentView).subviews.compactMap { $0 as? NSButton }
+                .sorted { $0.frame.minX < $1.frame.minX }
+            XCTAssertEqual(buttons.map { $0.accessibilityHelp() }, ["Open", "Active", "Minimized"])
+            bar.display([], screen: screen, compact: compact, pins: [pin])
+            let launcher = try XCTUnwrap(panel.contentView?.subviews.compactMap { $0 as? NSButton }.first)
+            XCTAssertEqual(launcher.accessibilityLabel(), "Example — Active")
+        }
+    }
+
+    @MainActor func testMenuUsesOriginalWindowEvenWhenTileIsReused() throws {
+        _ = NSApplication.shared
+        let first = Window(
+            pid: getpid(), element: AXUIElementCreateApplication(getpid()),
+            appName: "Example", title: "Untitled", minimized: false, focused: true)
+        let second = Window(
+            pid: getpid(), element: AXUIElementCreateSystemWide(),
+            appName: "Example", title: "Untitled", minimized: false, focused: false)
+        let bar = Bar()
+        defer { bar.hide() }
+        var closed: [Window] = []
+        bar.close = { closed.append($0) }
+        let screen = try XCTUnwrap(NSScreen.screens.first)
+        bar.display([first, second], screen: screen, compact: true)
+        let panel = try visibleBar()
+        let button = try XCTUnwrap(panel.contentView?.subviews.compactMap { $0 as? NSButton }.last)
+        let click = try XCTUnwrap(
+            NSEvent.mouseEvent(
+                with: .rightMouseDown, location: .zero, modifierFlags: [],
+                timestamp: 0, windowNumber: panel.windowNumber, context: nil, eventNumber: 1, clickCount: 1,
+                pressure: 1))
+        let menu = try XCTUnwrap(button.menu(for: click))
+        XCTAssertTrue(closed.isEmpty)
+        bar.display([second, first], screen: screen, compact: true)
+        let index = menu.indexOfItem(withTitle: "Close Window")
+        XCTAssertGreaterThanOrEqual(index, 0)
+        if index >= 0 { menu.performActionForItem(at: index) }
+        XCTAssertEqual(closed.count, 1)
+        XCTAssertTrue(closed.first?.matches(second) == true)
+    }
+
+    @MainActor func testRecycledButtonSelectsOnlyTheReplacementWindow() throws {
+        _ = NSApplication.shared
+        let first = Window(
+            pid: getpid(), element: AXUIElementCreateApplication(getpid()),
+            appName: "Example", title: "First", minimized: false, focused: true)
+        let second = Window(
+            pid: getpid(), element: AXUIElementCreateSystemWide(),
+            appName: "Example", title: "Second", minimized: false, focused: false)
+        let bar = Bar()
+        defer { bar.hide() }
+        var selected: [Window] = []
+        bar.choose = { selected.append($0) }
+        let screen = try XCTUnwrap(NSScreen.screens.first)
+        bar.display([first, second], screen: screen, compact: true)
+        let panel = try visibleBar()
+        let button = try XCTUnwrap(panel.contentView?.subviews.compactMap { $0 as? NSButton }.last)
+        bar.display([second], screen: screen, compact: true)
+        XCTAssertNil(button.superview)
+        bar.display([second, first], screen: screen, compact: true)
+        XCTAssertTrue(button.superview === panel.contentView)
+        button.performClick(nil)
+        XCTAssertEqual(selected.count, 1)
+        XCTAssertTrue(selected.first?.matches(first) == true)
+    }
+
+    @MainActor func testHoverShowsFullTitleAndDismissesWhenBarCloses() async throws {
+        _ = NSApplication.shared
+        let bar = Bar()
+        defer { bar.hide() }
+        let item = Window(
+            pid: getpid(), element: AXUIElementCreateApplication(getpid()), appName: "Example",
+            title: String(repeating: "A long document title ", count: 6), minimized: true, focused: false)
+        bar.display([item], screen: try XCTUnwrap(NSScreen.screens.first), compact: true)
+        let panel = try visibleBar()
+        let button = try XCTUnwrap(panel.contentView?.subviews.compactMap { $0 as? NSButton }.first)
+        let event = try XCTUnwrap(
+            NSEvent.enterExitEvent(
+                with: .mouseEntered, location: .zero, modifierFlags: [],
+                timestamp: 0, windowNumber: panel.windowNumber, context: nil, eventNumber: 1, trackingNumber: 0,
+                userData: nil))
+        button.mouseEntered(with: event)
+        // Let the delayed hover callback run on the main queue, even on a busy CI runner.
+        func visibleBubble() -> NSWindow? {
+            NSApp.windows.first { $0.isVisible && $0.level == .popUpMenu }
+        }
+        let deadline = ContinuousClock.now + .seconds(3)
+        while visibleBubble() == nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let bubble = try XCTUnwrap(visibleBubble())
+        XCTAssertTrue(bubble.ignoresMouseEvents)
+        XCTAssertFalse(bubble.isKeyWindow)
+        XCTAssertGreaterThan(bubble.frame.minY, panel.frame.maxY)
+        let lines = bubble.contentView?.subviews.compactMap { ($0 as? NSTextField)?.stringValue }
+        XCTAssertEqual(lines, ["Example · Minimized", item.title])
+        bar.hide()
+        XCTAssertFalse(bubble.isVisible)
+    }
+}
