@@ -31,12 +31,12 @@ final class SpaceAndPinsTests: XCTestCase {
         let fitter = WindowFitter()
         var window = Window(
             pid: getpid(), element: AXUIElementCreateApplication(getpid()),
-            appName: "Example", title: "Test", minimized: false, focused: true, standardFrame: maximized)
+            appName: "Example", title: "Test", minimized: false, focused: true, frame: maximized, canFit: true)
         var writes: [CGSize] = []
         func update(_ targets: [WorkArea]) {
             fitter.update([window], areas: targets, fresh: [getpid()]) { _, size in
                 writes.append(size)
-                window.standardFrame?.size = size
+                window.frame?.size = size
                 return true
             }
         }
@@ -47,7 +47,7 @@ final class SpaceAndPinsTests: XCTestCase {
         update([])
         XCTAssertEqual(writes.map(\.height), [1337, 1313, 1349, 1409])
         update([area(36)])
-        window.standardFrame = CGRect(x: 120, y: 32, width: 1300, height: 1120)
+        window.frame = CGRect(x: 120, y: 32, width: 1300, height: 1120)
         update([area(60)])
         update([])
         XCTAssertEqual(writes.count, 5)

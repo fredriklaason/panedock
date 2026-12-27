@@ -43,7 +43,7 @@ final class WindowFitter {
         let live = Set(windows.map(\.element))
         applied = applied.filter { live.contains($0.key) }
         for window in windows where fresh.contains(window.pid) && !window.minimized {
-            guard let frame = window.standardFrame else { continue }
+            guard window.canFit, let frame = window.frame else { continue }
             let element = window.element
             let last = applied[element]
             let managed = last?.adjusted == frame

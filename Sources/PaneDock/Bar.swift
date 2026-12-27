@@ -41,7 +41,11 @@ enum ActivityIndicator: String {
 
 private final class Tile: NSButton {
     weak var bar: Bar?
-    var slot: IconSlot?
+    var slot: IconSlot? {
+        didSet {
+            if oldValue != nil && oldValue != slot { layer?.removeAnimation(forKey: "click") }
+        }
+    }
     var invoke: (() -> Void)?
     var contextMenu: (() -> NSMenu?)?
     weak var label: HoverLabel?
@@ -101,8 +105,19 @@ private final class Tile: NSButton {
     }
 
     required init?(coder: NSCoder) { fatalError() }
-    @objc private func choose() {
+    @objc func choose() {
         label?.dismiss()
+        // A fast click can start and finish between two display frames. Let the
+        // compositor fade the press independently of the app's response.
+        if slot != nil, let layer {
+            let flash = CABasicAnimation(keyPath: "backgroundColor")
+            flash.fromValue = NSColor(white: 1, alpha: 0.18).cgColor
+            flash.toValue = NSColor(white: 1, alpha: 0).cgColor
+            flash.duration = 0.22
+            flash.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            layer.cornerRadius = 12
+            layer.add(flash, forKey: "click")
+        }
         invoke?()
     }
 
@@ -198,7 +213,7 @@ private final class Tile: NSButton {
 
     private func drawIndicator(at center: CGFloat) {
         let y = bounds.maxY - 3
-        switch launching ? .active : indicator {
+        switch indicator {
         case .none:
             return
         case .open, .running:
@@ -220,14 +235,15 @@ private final class Tile: NSButton {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let active = indicator == .active || launching
+        let active = indicator == .active
         let tint = active ? Self.mint : NSColor.white
-        let fill: CGFloat = isHighlighted ? 0.26 : hover ? (active ? 0.21 : 0.11) : (active ? 0.14 : 0)
+        let fill: CGFloat =
+            isHighlighted ? 0.26 : launching ? 0.18 : hover ? (active ? 0.21 : 0.11) : (active ? 0.14 : 0)
         if fill > 0 {
             let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 12, yRadius: 12)
             tint.withAlphaComponent(fill).setFill()
             path.fill()
-            tint.withAlphaComponent(active ? 0.26 : 0.08).setStroke()
+            tint.withAlphaComponent(launching ? 0.48 : active ? 0.26 : 0.08).setStroke()
             path.stroke()
         }
         guard let item else {
@@ -420,7 +436,11 @@ final class Bar {
             }
             guard panel.isVisible else { break }
             let point = surface.convert(next.locationInWindow, from: nil)
-            if drag == nil && hypot(point.x - start.x, point.y - start.y) >= 4 {
+            // Reordering is horizontal. Allow a little more vertical hand
+            // movement, and never turn a release alone into a reorder.
+            if drag == nil, next.type == .leftMouseDragged,
+                abs(point.x - start.x) >= 6 || abs(point.y - start.y) >= 10
+            {
                 drag = DragPreview(tile: tile, surface: surface, start: start)
             }
             let destination = drag?.update(point)
@@ -438,13 +458,13 @@ final class Bar {
         if let target {
             moveIcon?(source, target)
         } else if click {
-            tile.invoke?()
+            tile.choose()
         }
         if pending { redraw?() }
     }
 
     private struct LabelKey: Hashable {
-        let pid: pid_t
+        let app: String
         let title: String
     }
 
@@ -619,7 +639,9 @@ final class Bar {
         arrow(previous, back: true)
         arrow(next, back: false)
 
-        let keys = windows.map { LabelKey(pid: $0.pid, title: compact ? "" : $0.title) }
+        let keys = windows.map {
+            LabelKey(app: bundleIDs[$0.pid] ?? "pid:\($0.pid)", title: compact ? "" : $0.title)
+        }
         var counts: [LabelKey: Int] = [:]
         let numbers = keys.map { key -> Int in
             counts[key, default: 0] += 1

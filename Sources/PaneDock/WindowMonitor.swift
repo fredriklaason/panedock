@@ -28,6 +28,7 @@ final class WindowMonitor {
         var stale = false
         var subscribing = false
         var retries = 0
+        var detailRetry: DispatchWorkItem?
         var titles: TitleBatch?
         var observer: AXObserver?
         init(_ app: Application) { self.app = app }
@@ -220,7 +221,9 @@ final class WindowMonitor {
         }
     }
 
-    private func query(_ entry: Entry) {
+    private func query(_ entry: Entry, retryDetails: Bool = true) {
+        entry.detailRetry?.cancel()
+        entry.detailRetry = nil
         entry.titles = nil
         guard !entry.reading else {
             entry.pending = true
@@ -283,9 +286,22 @@ final class WindowMonitor {
                 }
             }
         }
-        reads.addOperation {
-            let result = Windows.read(app)
-            DispatchQueue.main.async { completion(result) }
+        let previous = entry.windows
+        reads.addOperation { [weak self, weak entry] in
+            let result = Windows.read(app, previous: previous)
+            DispatchQueue.main.async { [weak self, weak entry] in
+                completion(result?.windows)
+                // A newer refresh supersedes this retry. Never poll a hung app.
+                guard retryDetails, result?.incomplete == true, let self, let entry,
+                    self.entries[app.pid] === entry, !entry.reading
+                else { return }
+                let retry = DispatchWorkItem { [weak self, weak entry] in
+                    guard let entry else { return }
+                    self?.query(entry, retryDetails: false)
+                }
+                entry.detailRetry = retry
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: retry)
+            }
         }
     }
 

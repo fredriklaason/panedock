@@ -114,6 +114,10 @@ final class ActionsTests: XCTestCase {
         button.performClick(nil)
         XCTAssertEqual(selected.count, 1)
         XCTAssertTrue(selected.first?.matches(first) == true)
+        let layer = try XCTUnwrap(button.layer)
+        XCTAssertNotNil(layer.animation(forKey: "click"))
+        bar.display([first, second], screen: screen, compact: true)
+        XCTAssertNil(layer.animation(forKey: "click"), "Click feedback followed the slot to another window")
     }
 
     @MainActor func testCompactTitleUpdatesAccessibilityWithoutRedrawingTheIcon() throws {

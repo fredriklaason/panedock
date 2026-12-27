@@ -69,7 +69,9 @@ struct Fixture {
                     try? FileManager.default.removeItem(atPath: folder + "close" + group)
                     let info = Application(pid: getpid(), name: "Fixture", active: app.isActive)
                     guard
-                        let target = Windows.read(info)?.first(where: { $0.title == "PaneDock test " + label })
+                        let target = Windows.read(info)?.windows.first(where: {
+                            $0.title == "PaneDock test " + label
+                        })
                     else {
                         put("closed" + group, "missing window")
                         return
@@ -93,7 +95,7 @@ struct Fixture {
                 }
                 if let label = get("select" + group) {
                     let info = Application(pid: getpid(), name: "Fixture", active: app.isActive)
-                    let list = Windows.read(info) ?? []
+                    let list = Windows.read(info)?.windows ?? []
                     let target = list.first { $0.title == "PaneDock test " + label }
                     let ok = target.map(Windows.select) ?? false
                     put("result" + group, ok ? "ok" : "failed (\(list.count) windows)")

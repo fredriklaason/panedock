@@ -7,6 +7,51 @@ final class ResponsivenessTests: XCTestCase {
     let slow = Application(pid: 901000, name: "Slow", active: false)
     let fast = Application(pid: 902000, name: "Fast", active: true)
 
+    func testTimeoutRetainsOnlyListedWindowsAndDoesNotReuseGeometryForFitting() throws {
+        let elements = (1...6).map { AXUIElementCreateApplication(pid_t(910000 + $0)) }
+        let frame = CGRect(x: -1600, y: 0, width: 1600, height: 900)
+        let previous = elements.prefix(5).map {
+            Window(
+                pid: fast.pid, element: $0, appName: fast.name, title: "Previous", minimized: false,
+                focused: true, frame: frame, canFit: true)
+        }
+        // The first window closed. One listed window stalled, a second changed
+        // normally, and the rest are invalid, a panel, or unverified.
+        let result = Windows.snapshot(
+            fast, elements: Array(elements.dropFirst()), focused: elements[2], previous: previous
+        ) { element in
+            switch element {
+            case elements[2]: return (.success, [kAXStandardWindowSubrole, "Fresh", false, 0, 0, false])
+            case elements[3]: return (.invalidUIElement, nil)
+            case elements[4]: return (.success, [kAXFloatingWindowSubrole, "Panel", false, 0, 0, false])
+            default: return (.cannotComplete, nil)
+            }
+        }
+        XCTAssertTrue(result.incomplete)
+        XCTAssertEqual(result.windows.map(\.element), [elements[1], elements[2]])
+        XCTAssertEqual(result.windows.map(\.focused), [false, true])
+        XCTAssertEqual(result.windows.map(\.title), ["Previous", "Fresh"])
+        let retained = try XCTUnwrap(result.windows.first)
+        XCTAssertEqual(retained.frame, frame)
+        XCTAssertFalse(retained.canFit)
+        var error = AXError.cannotComplete
+        let timeout = try XCTUnwrap(AXValueCreate(.axError, &error))
+        let partial = Windows.snapshot(
+            fast, elements: [retained.element], focused: retained.element, previous: result.windows
+        ) { _ in
+            (.success, [timeout, "Unknown", false, 0, 0, false])
+        }
+        XCTAssertTrue(partial.incomplete)
+        XCTAssertEqual(partial.windows.map(\.title), ["Previous"])
+        XCTAssertEqual(partial.windows.map(\.focused), [true])
+        let closed = Windows.snapshot(fast, elements: [], focused: nil, previous: result.windows) { _ in
+            XCTFail("No windows left to read")
+            return (.cannotComplete, nil)
+        }
+        XCTAssertFalse(closed.incomplete)
+        XCTAssertTrue(closed.windows.isEmpty)
+    }
+
     @MainActor func testOpeningAndClosingPublishWhileAnotherAppIsStalled() async {
         var requests: [pid_t: ([Window]?) -> Void] = [:]
         let monitor = WindowMonitor { app, finish in requests[app.pid] = finish }
@@ -139,7 +184,7 @@ final class ResponsivenessTests: XCTestCase {
             XCTAssertTrue(windows.first?.matches(item) == true)
             if fresh.isEmpty {
                 XCTAssertEqual(windows.first?.title, self.fast.name)
-                XCTAssertNil(windows.first?.standardFrame)
+                XCTAssertNil(windows.first?.frame)
                 XCTAssertEqual(windows.first?.isOpening, true)
                 visible.fulfill()
             } else {

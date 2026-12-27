@@ -7,7 +7,8 @@ struct Window {
     var title: String
     let minimized: Bool
     let focused: Bool
-    var standardFrame: CGRect? = nil
+    var frame: CGRect? = nil
+    var canFit = false
     var isOpening = false
 
     func matches(_ other: Window) -> Bool {
@@ -38,15 +39,17 @@ enum Windows {
         return result
     }
 
-    private static func standardFrame(_ fields: [Any], role: String) -> CGRect? {
-        guard role == kAXStandardWindowSubrole, fields[5] as? Bool != true,
-            CFGetTypeID(fields[3] as CFTypeRef) == AXValueGetTypeID(),
+    private static func frame(_ fields: [Any]) -> CGRect? {
+        guard CFGetTypeID(fields[3] as CFTypeRef) == AXValueGetTypeID(),
             CFGetTypeID(fields[4] as CFTypeRef) == AXValueGetTypeID()
         else { return nil }
         var position = CGPoint.zero
         var size = CGSize.zero
         guard AXValueGetValue(fields[3] as! AXValue, .cgPoint, &position),
             AXValueGetValue(fields[4] as! AXValue, .cgSize, &size)
+        else { return nil }
+        guard position.x.isFinite, position.y.isFinite, size.width.isFinite, size.height.isFinite,
+            size.width > 0, size.height > 0
         else { return nil }
         return CGRect(origin: position, size: size)
     }
@@ -55,7 +58,12 @@ enum Windows {
         role == kAXStandardWindowSubrole || role == kAXDialogSubrole
     }
 
-    static func read(_ app: Application) -> [Window]? {
+    struct Snapshot {
+        var windows: [Window]
+        var incomplete: Bool
+    }
+
+    static func read(_ app: Application, previous: [Window] = []) -> Snapshot? {
         let root = AXUIElementCreateApplication(app.pid)
         AXUIElementSetMessagingTimeout(root, 0.18)
         let elements: [AXUIElement]
@@ -79,21 +87,49 @@ enum Windows {
                 kAXSubroleAttribute, kAXTitleAttribute, kAXMinimizedAttribute, kAXPositionAttribute,
                 kAXSizeAttribute, "AXFullScreen",
             ] as CFArray
-        return elements.compactMap { element in
+        return snapshot(app, elements: elements, focused: focused, previous: previous) { element in
             AXUIElementSetMessagingTimeout(element, 0.18)
             var values: CFArray?
-            guard AXUIElementCopyMultipleAttributeValues(element, keys, [], &values) == .success,
-                let fields = values as? [Any], fields.count == 6,
-                let role = fields[0] as? String,
-                supportsRole(role)
+            let status = AXUIElementCopyMultipleAttributeValues(element, keys, [], &values)
+            return (status, values as? [Any])
+        }
+    }
+
+    // A multiple-attribute read can also succeed with an error in the role field.
+    private static func timedOut(_ field: Any?) -> Bool {
+        guard let field, CFGetTypeID(field as CFTypeRef) == AXValueGetTypeID() else { return false }
+        var error = AXError.success
+        return AXValueGetValue(field as! AXValue, .axError, &error) && error == .cannotComplete
+    }
+
+    static func snapshot(
+        _ app: Application, elements: [AXUIElement], focused: CFTypeRef?, previous: [Window],
+        details: (AXUIElement) -> (AXError, [Any]?)
+    ) -> Snapshot {
+        var incomplete = false
+        let windows = elements.compactMap { element -> Window? in
+            let (status, fields) = details(element)
+            let selected = focused.map { CFEqual($0, element) } ?? false
+            let role = fields?.first as? String
+            if status == .cannotComplete || (status == .success && role == nil && timedOut(fields?.first)) {
+                // The app still lists this exact window. Keep its slot through a
+                // timeout, but never resize it using an old frame.
+                incomplete = true
+                guard let old = previous.first(where: { CFEqual($0.element, element) }) else { return nil }
+                return Window(
+                    pid: app.pid, element: element, appName: app.name, title: old.title,
+                    minimized: old.minimized, focused: selected, frame: old.frame)
+            }
+            guard status == .success, let fields, fields.count == 6, supportsRole(role)
             else { return nil }
             return Window(
                 pid: app.pid, element: element, appName: app.name,
                 title: title(fields[1] as? String ?? "", fallback: app.name),
                 minimized: fields[2] as? Bool ?? false,
-                focused: focused.map { CFEqual($0, element) } ?? false,
-                standardFrame: standardFrame(fields, role: role))
+                focused: selected,
+                frame: frame(fields), canFit: role == kAXStandardWindowSubrole && fields[5] as? Bool != true)
         }
+        return Snapshot(windows: windows, incomplete: incomplete)
     }
 
     // AX lists often come back in front-to-back order. A click must not move its button.
@@ -106,7 +142,14 @@ enum Windows {
             groups[item.pid, default: []].append(item)
         }
         for old in previous {
-            if let item = live.removeValue(forKey: old.element) { append(item) }
+            guard var item = live.removeValue(forKey: old.element) else { continue }
+            // Minimized windows may report the Dock's location or no frame at all.
+            // Retain the last position for ordering only, never for a resize.
+            if item.minimized || item.frame == nil, let previousFrame = old.frame {
+                item.frame = previousFrame
+                item.canFit = false
+            }
+            append(item)
         }
         for window in fresh {
             if let item = live.removeValue(forKey: window.element) { append(item) }

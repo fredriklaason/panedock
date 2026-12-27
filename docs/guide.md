@@ -38,7 +38,9 @@ Choose **Pin to PaneDock** on a window to keep a launcher when its last window c
 | Launchers First | Apps without visible windows sit on the left. Open apps follow in launch order. |
 | Custom | Drag an icon past a neighbor and release it to save your layout. Release away from the bar to cancel. |
 
-Each drag switches to **Custom**. You can switch to another mode and return to your saved layout. PaneDock saves an app identifier for each slot. After a restart, windows from the same app fill their slots from left to right. Apps without a bundle identifier keep their position for the session.
+**Order Windows by Position** is on by default. Windows of the same app fill that app’s slots from the leftmost display to the rightmost, even when the bar appears on only one display. A window spanning displays belongs to the one containing more of it. On each display, window centers sort left to right, then top to bottom. Moving a window updates its number after the drag ends. Switching tabs or focusing a window keeps the order. Minimized windows keep their last known position.
+
+Turn off **Order Windows by Position** to arrange individual windows of the same app by hand. Each drag switches to **Custom**. You can switch to another mode and return to your saved layout. PaneDock saves an app identifier for each slot. After a restart, windows from the same app fill their slots from left to right. Apps without a bundle identifier keep their position for the session.
 
 Use **Icon Size** for 24 to 60 point icons and **Spacing** for Tight, Standard or Roomy gaps. On a crowded bar, use the arrows to page through windows and the ellipsis for more launchers.
 
@@ -53,7 +55,7 @@ Use **Icon Size** for 24 to 60 point icons and **Spacing** for Tight, Standard o
 ## Troubleshooting
 
 - **No bar after granting access.** Quit and reopen the same copy. If it still requests access, click **Show This Copy in Finder**, remove the old entry in Accessibility settings, drag in the current app and enable it.
-- **Missing or stale window.** Choose **Refresh Windows**. Title changes can take up to a second. Hidden apps, utility panels, windows on other Spaces and apps with incomplete Accessibility support can be absent.
+- **Missing or stale window.** Choose **Refresh Windows**. Title changes are batched for three seconds. Hidden apps, utility panels, windows on other Spaces and apps with incomplete Accessibility support can be absent.
 - **A beep or extra windows came forward.** A beep means PaneDock could not complete or confirm the action. Apps can impose their own window ordering, particularly with dialogs and full-screen windows.
 - **Apple Dock stayed hidden after a crash.** Reopen PaneDock and choose **Quit PaneDock** from the menu bar to restore the saved settings.
 

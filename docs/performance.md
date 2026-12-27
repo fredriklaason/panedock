@@ -6,6 +6,10 @@ When an app reports a new window, PaneDock checks its Accessibility subrole off 
 
 Title notifications are batched per app for three seconds. PaneDock reads only the changed titles on a separate queue. In Icons Only mode this updates the hover label and accessibility text without repainting the icon. Opening, closing and focusing windows bypass the title delay. If an app misses a window notification, title changes alone won't rediscover that window. The next refresh of that app can pick it up. Changing Spaces, waking the Mac or choosing **Refresh Windows** triggers a full scan.
 
+Click feedback fades on the button’s layer while PaneDock sends the action. The button keeps its position and the active underline follows confirmed focus. Small pointer movements are allowed during a click. Reordering starts only on a drag event.
+
+If a window detail request times out while the app still lists the window, PaneDock keeps its previous button and retries that app once after 350 ms. A newer refresh supersedes the retry. Cached frames can keep windows in order, but PaneDock waits for fresh geometry before resizing them. A close notification or a window missing from the list still removes the button immediately.
+
 ## Run the probes
 
 Build PaneDock first to create the `.build` directory. Run these checks individually with the installed bar visible, spare room for one more window button (five for the multi-window opening probe) and no other window changes. The test app takes focus and closes only its own windows.

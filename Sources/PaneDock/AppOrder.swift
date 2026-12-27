@@ -39,7 +39,8 @@ struct AppArrangement {
 
     init(
         order: AppOrder, windows: [Window], pins: [PinnedApp], excluded: Set<String>,
-        bundleIDs: [pid_t: String], launchDates: [pid_t: Date], custom: CustomOrder = CustomOrder()
+        bundleIDs: [pid_t: String], launchDates: [pid_t: Date], custom: CustomOrder = CustomOrder(),
+        screens: [CGRect] = []
     ) {
         var groups: [Group] = []
         var positions: [Owner: Int] = [:]
@@ -95,7 +96,11 @@ struct AppArrangement {
                 }
             }
         }
-        icons = order == .custom ? custom.arranged(items) : items
+        if order == .custom { items = custom.arranged(items) }
+        if !screens.isEmpty, groups.contains(where: { $0.indices.count > 1 }) {
+            Self.orderByPosition(&items, windows: windows, byWindow: byWindow, screens: screens)
+        }
+        icons = items
         var indices: [Int] = []
         var launchers: [PinnedApp] = []
         var preceding: [Int] = []
@@ -110,5 +115,44 @@ struct AppArrangement {
         windowIndices = indices
         self.pins = launchers
         windowsBeforePins = order == .launchersFirst ? nil : preceding
+    }
+
+    // Refill each app's existing slots, even when other apps sit between them.
+    // Unknown positions (e.g. early launch buttons) stay in their own slots.
+    private static func orderByPosition(
+        _ items: inout [IconSlot], windows: [Window], byWindow: [IconSlot: Int], screens: [CGRect]
+    ) {
+        // AppKit screens start at the bottom left. AX starts at the primary display's top left.
+        let top = screens[0].maxY
+        let displays = screens.map {
+            CGRect(x: $0.minX, y: top - $0.maxY, width: $0.width, height: $0.height)
+        }.sorted { ($0.minX, $0.minY) < ($1.minX, $1.minY) }
+
+        func displayIndex(for frame: CGRect) -> Int {
+            var best = 0
+            var largest: CGFloat = 0
+            for (index, display) in displays.enumerated() {
+                let overlap = display.intersection(frame)
+                let area = overlap.width * overlap.height
+                if area > largest {
+                    largest = area
+                    best = index
+                }
+            }
+            return best
+        }
+
+        typealias Placement = (slot: Int, icon: IconSlot, key: (Int, CGFloat, CGFloat))
+        let slots = Dictionary(grouping: items.indices, by: { items[$0].app })
+        for indices in slots.values where indices.count > 1 {
+            let placed = indices.compactMap { slot -> Placement? in
+                let icon = items[slot]
+                guard let index = byWindow[icon], let frame = windows[index].frame else { return nil }
+                return (slot, icon, (displayIndex(for: frame), frame.midX, frame.midY))
+            }
+            for (destination, source) in zip(placed, placed.sorted(by: { $0.key < $1.key })) {
+                items[destination.slot] = source.icon
+            }
+        }
     }
 }

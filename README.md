@@ -16,7 +16,7 @@ PaneDock is a native Mac dock that gives each window its own button. Bring one w
 
 ## Make it yours
 
-- **Drag windows into place.** Put your editor next to one Terminal window and leave another at the far end. PaneDock remembers your layout.
+- **Drag windows into place.** PaneDock remembers your app layout. Windows of the same app follow their screen positions by default, so Chrome 1 is on the left and Chrome 2 is on the right.
 - **Pin the apps you reach for.** Start with your existing Dock favorites. Right-click any app to keep its launcher after the last window closes.
 - **Go compact.** Switch on **Icons Only** for numbered windows. Hover for the full title.
 - **Keep the bottom edge clear.** PaneDock can fit maximized windows above the bar and show it on every display.

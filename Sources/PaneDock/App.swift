@@ -11,6 +11,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var activity = AppActivity()
     private var launchDates: [pid_t: Date] = [:]
     private var arrangement: AppArrangement?
+    private var orderByPosition = !UserDefaults.standard.bool(forKey: "manualWindowOrder")
     private var customOrder = CustomOrder(
         saved: UserDefaults.standard.stringArray(forKey: "customAppOrder") ?? [])
     private var appOrder = AppOrder(preference: UserDefaults.standard.string(forKey: "appOrder"))
@@ -244,6 +245,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             for mode in AppOrder.allCases {
                 option(order, mode.title, #selector(changeOrder(_:)), mode.rawValue, mode == appOrder)
             }
+            add("Order Windows by Position", #selector(togglePositionOrder), checked: orderByPosition)
             let sizes = submenu("Icon Size")
             for size in BarStyle.sizes {
                 let name = size == 36 ? "36 pt (Default)" : "\(size) pt"
@@ -270,7 +272,15 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func quit() { NSApp.terminate(nil) }
+    @objc private func togglePositionOrder() {
+        orderByPosition.toggle()
+        preferences.set(!orderByPosition, forKey: "manualWindowOrder")
+        arrangement = nil
+        drawBars()
+    }
+
     @objc private func layoutChanged() {
+        arrangement = nil
         drawBars()
         refresh()
     }
@@ -409,18 +419,22 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func received(_ list: [Window], fresh: Set<pid_t>) {
         guard trusted, !hidden, !terminating else { return }
         let next = Windows.ordered(list, after: windows)
-        if bars.isEmpty
+        // A move can change the click target without changing the title or focus.
+        let layoutChanged = !windows.elementsEqual(next) {
+            $0.matches($1) && (!orderByPosition || $0.frame == $1.frame)
+        }
+        let needsDisplay =
+            bars.isEmpty || layoutChanged
             || !windows.elementsEqual(
                 next,
                 by: { a, b in
-                    a.matches(b) && a.title == b.title && a.focused == b.focused
+                    a.title == b.title && a.focused == b.focused
                         && a.minimized == b.minimized && a.isOpening == b.isOpening
                 })
-        {
-            if !windows.elementsEqual(next, by: { $0.matches($1) }) { arrangement = nil }
-            windows = next
-            drawBars()
-        }
+        if layoutChanged { arrangement = nil }
+        // Keep current positions even when manual ordering is enabled.
+        windows = next
+        if needsDisplay { drawBars() }
         if NSEvent.pressedMouseButtons & 1 != 0 && !fresh.isEmpty {
             resizing.formUnion(fresh)
             deferResize()
@@ -436,7 +450,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if arrangement == nil {
             arrangement = AppArrangement(
                 order: appOrder, windows: windows, pins: pins.apps, excluded: pins.excluded,
-                bundleIDs: bundleIDs, launchDates: launchDates, custom: customOrder)
+                bundleIDs: bundleIDs, launchDates: launchDates, custom: customOrder,
+                screens: orderByPosition ? NSScreen.screens.map(\.frame) : [])
         }
         guard let arrangement else { return }
         let ordered = arrangement.windowIndices.map { windows[$0] }
