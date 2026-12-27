@@ -1102,7 +1102,8 @@ final class Bar {
             tile.launch(app) { [weak self] in self?.launched?($0) }
         }
         tile.contextMenu = { [weak self] in
-            let running = NSRunningApplication.runningApplications(withBundleIdentifier: app.id).first
+            let running = NSRunningApplication.runningApplications(withBundleIdentifier: app.id)
+                .first { $0.activationPolicy == .regular && !$0.isTerminated }
             return TileMenu(name: app.name, running: running, open: open, pin: self?.pinAction(app))
         }
         tile.configureLauncher(

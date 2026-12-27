@@ -47,7 +47,9 @@ final class TileMenu: NSMenu {
                 action: #selector(changePin), keyEquivalent: ""
             ).target = self
         }
-        if let running, !running.isTerminated, running.processIdentifier != getpid() {
+        if let running, !running.isTerminated, running.activationPolicy == .regular,
+            running.processIdentifier != getpid()
+        {
             let isFinder = running.bundleIdentifier == "com.apple.finder"
             let alreadyHasShow = open != nil && running.isHidden
             if (!alreadyHasShow || !isFinder), !items.isEmpty { addItem(.separator()) }

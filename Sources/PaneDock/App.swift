@@ -12,6 +12,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var applications: [pid_t: Application] = [:]
     private var runningApps: [pid_t: PinnedApp] = [:]
     private var runningAppsObserver: NSKeyValueObservation?
+    private let policyWatcher = AppPolicyWatcher()
     private var agentBundles: [String: Bool] = [:]
     private var bundleIDs: [pid_t: String] = [:]
     private var activity = AppActivity()
@@ -110,8 +111,20 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NotificationCenter.default.addObserver(
             self, selector: #selector(layoutChanged),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
-        // Mac Catalyst apps (such as Messages) switch to BackgroundOnly before exiting,
-        // so NSWorkspace.didTerminateApplicationNotification never fires for them.
+        // Mac Catalyst apps (such as Messages) switch to BackgroundOnly immediately on quit
+        // and only exit later, suppressing NSWorkspace.didTerminateApplicationNotification.
+        // Observe each tracked app's activationPolicy for instant removal, and keep the
+        // runningApplications observer as a fallback for unexpected exits.
+        policyWatcher.onUnavailable = { [weak self] pid in
+            guard let self, !self.terminating, self.isTracked(pid) else { return }
+            if let app = self.policyWatcher.application(for: pid)
+                ?? NSRunningApplication(processIdentifier: pid),
+                app.activationPolicy == .regular, !app.isTerminated
+            {
+                return
+            }
+            self.removeTerminated(pid)
+        }
         runningAppsObserver = NSWorkspace.shared.observe(\.runningApplications, options: [.old]) {
             [weak self] _, change in
             guard let removed = change.oldValue, !removed.isEmpty else { return }
@@ -136,6 +149,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         terminating = true
         runningAppsObserver?.invalidate()
         runningAppsObserver = nil
+        policyWatcher.stop()
         badges.setActive(false)
         fitting.sync { self.fitter.restoreAll() }
         dock.setHidden(false)
@@ -186,6 +200,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
                 // Running apps without visible windows stay reachable until they terminate.
                 if app.activationPolicy == .regular, pid != getpid() {
+                    policyWatcher.track(app)
                     if runningApps[pid] == nil, let entry = windowlessEntry(for: app) {
                         runningApps[pid] = entry
                     }
@@ -201,6 +216,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let pid = app.processIdentifier
                 if note.name == NSWorkspace.didLaunchApplicationNotification {
                     if app.activationPolicy == .regular, pid != getpid() {
+                        policyWatcher.track(app)
                         if runningApps[pid] == nil, let entry = windowlessEntry(for: app) {
                             runningApps[pid] = entry
                             if launchDates[pid] == nil { launchDates[pid] = app.launchDate ?? Date() }
@@ -234,6 +250,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for delay in [0.09, 0.3, 0.8, 1.8, 4.0] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                 guard let self, !app.isTerminated, !app.isHidden,
+                    app.activationPolicy == .regular,
                     !self.windows.contains(where: { $0.pid == pid })
                 else { return }
                 self.schedule(pid: pid)
@@ -249,6 +266,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         if notification == kAXUIElementDestroyedNotification {
+            if let app = policyWatcher.application(for: pid),
+                app.activationPolicy != .regular || app.isTerminated
+            {
+                removeTerminated(pid)
+                return
+            }
             monitor.destroyed(element, pid: pid)
             return
         }
@@ -489,6 +512,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hidden.toggle()
         if hidden {
             monitor.stop()
+            policyWatcher.stop()
             resizing.removeAll()
             fitting.async { self.fitter.restoreAll() }
         }
@@ -509,6 +533,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 setup?.close()
             } else {
                 monitor.stop()
+                policyWatcher.stop()
                 windows = []
                 arrangement = nil
                 drawBars()
@@ -552,6 +577,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if removeTerminated(pid, redraw: false) { layoutDirty = true }
                 continue
             }
+            policyWatcher.track(app)
             applications[pid] =
                 app.isHidden
                 ? nil
@@ -572,6 +598,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         updateActivity()
         if full {
+            policyWatcher.retain(
+                pids: Set(applications.keys).union(runningApps.keys).union(bundleIDs.keys))
             trimIcons()
             badges.seed(pins: pins.apps, running: candidates)
             badges.scheduleRefresh(after: 0.4)
@@ -591,6 +619,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // without a bundle ID would briefly duplicate a pinned launcher for one frame.
     @discardableResult
     private func removeTerminated(_ pid: pid_t, redraw: Bool = true) -> Bool {
+        policyWatcher.untrack(pid)
         applications[pid] = nil
         let removedWindows = windows.contains { $0.pid == pid }
         if removedWindows {
@@ -922,4 +951,87 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
         }
     }
+}
+
+// Observe activationPolicy and isTerminated on tracked regular apps so Mac Catalyst
+// apps (such as Messages) that switch to BackgroundOnly before exiting disappear
+// immediately instead of lingering until the process terminates.
+// Retain each observed NSRunningApplication until its KVO tokens are invalidated;
+// NSRunningApplication crashes on dealloc if any KVO observer is still attached.
+final class AppPolicyWatcher {
+    private final class Entry {
+        let app: NSRunningApplication
+        private var policy: NSKeyValueObservation?
+        private var terminated: NSKeyValueObservation?
+
+        init(_ app: NSRunningApplication, onUnavailable: @escaping (pid_t) -> Void) {
+            self.app = app
+            let pid = app.processIdentifier
+            let notify = {
+                // Always bounce asynchronously onto main so untracking/invalidating
+                // never re-enters KVO delivery or deallocates the observed app inline.
+                DispatchQueue.main.async { onUnavailable(pid) }
+            }
+            policy = app.observe(\.activationPolicy, options: [.new]) { app, _ in
+                guard app.activationPolicy != .regular else { return }
+                notify()
+            }
+            terminated = app.observe(\.isTerminated, options: [.new]) { app, _ in
+                guard app.isTerminated else { return }
+                notify()
+            }
+        }
+
+        func invalidate() {
+            policy?.invalidate()
+            policy = nil
+            terminated?.invalidate()
+            terminated = nil
+        }
+
+        deinit { invalidate() }
+    }
+
+    private var entries: [pid_t: Entry] = [:]
+    var onUnavailable: ((pid_t) -> Void)?
+
+    func application(for pid: pid_t) -> NSRunningApplication? {
+        entries[pid]?.app
+    }
+
+    func track(_ app: NSRunningApplication) {
+        let pid = app.processIdentifier
+        if let existing = entries[pid] {
+            if existing.app.isEqual(app) { return }
+            existing.invalidate()
+            entries[pid] = nil
+        }
+        let entry = Entry(app) { [weak self] pid in
+            self?.onUnavailable?(pid)
+        }
+        if app.activationPolicy != .regular || app.isTerminated {
+            entry.invalidate()
+            DispatchQueue.main.async { [weak self] in self?.onUnavailable?(pid) }
+            return
+        }
+        entries[pid] = entry
+    }
+
+    func untrack(_ pid: pid_t) {
+        entries.removeValue(forKey: pid)?.invalidate()
+    }
+
+    func retain(pids: Set<pid_t>) {
+        for pid in Array(entries.keys) where !pids.contains(pid) {
+            untrack(pid)
+        }
+    }
+
+    func stop() {
+        let active = entries
+        entries.removeAll()
+        for entry in active.values { entry.invalidate() }
+    }
+
+    deinit { stop() }
 }
