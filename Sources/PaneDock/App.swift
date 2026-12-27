@@ -11,6 +11,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var permissionTimer: Timer?
     private var applications: [pid_t: Application] = [:]
     private var runningApps: [pid_t: PinnedApp] = [:]
+    private var runningAppsObserver: NSKeyValueObservation?
     private var agentBundles: [String: Bool] = [:]
     private var bundleIDs: [pid_t: String] = [:]
     private var activity = AppActivity()
@@ -109,6 +110,20 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NotificationCenter.default.addObserver(
             self, selector: #selector(layoutChanged),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        // Mac Catalyst apps (such as Messages) switch to BackgroundOnly before exiting,
+        // so NSWorkspace.didTerminateApplicationNotification never fires for them.
+        runningAppsObserver = NSWorkspace.shared.observe(\.runningApplications, options: [.old]) {
+            [weak self] _, change in
+            guard let removed = change.oldValue, !removed.isEmpty else { return }
+            let pids = removed.map(\.processIdentifier)
+            let handle = { [weak self] in
+                guard let self else { return }
+                for pid in pids where self.isTracked(pid) {
+                    self.removeTerminated(pid)
+                }
+            }
+            if Thread.isMainThread { handle() } else { DispatchQueue.main.async(execute: handle) }
+        }
         trusted = AXIsProcessTrusted()
         if !trusted || !hidesDock { dock.setHidden(false) }
         configurePermissionCheck()
@@ -119,6 +134,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         terminating = true
+        runningAppsObserver?.invalidate()
+        runningAppsObserver = nil
         badges.setActive(false)
         fitting.sync { self.fitter.restoreAll() }
         dock.setHidden(false)
@@ -153,12 +170,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
         if let app {
             switch note.name {
-            case NSWorkspace.didTerminateApplicationNotification, NSWorkspace.didHideApplicationNotification:
+            case NSWorkspace.didTerminateApplicationNotification:
+                removeTerminated(app.processIdentifier)
+                return
+            case NSWorkspace.didHideApplicationNotification:
                 let pid = app.processIdentifier
                 applications[pid] = nil
-                // Drop this process's windows synchronously before clearing bundleIDs or
-                // redrawing; monitor.remove(pid) publishes asynchronously and a stale window
-                // without a bundle ID would briefly duplicate a pinned launcher for one frame.
                 let removedWindows = windows.contains { $0.pid == pid }
                 var needsRedraw = removedWindows
                 if removedWindows {
@@ -168,15 +185,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     fitting.async { self.fitter.prune(keeping: live) }
                 }
                 // Running apps without visible windows stay reachable until they terminate.
-                if note.name == NSWorkspace.didTerminateApplicationNotification {
-                    bundleIDs[pid] = nil
-                    launchDates[pid] = nil
-                    if runningApps.removeValue(forKey: pid) != nil {
-                        arrangement = nil
-                        needsRedraw = true
-                    }
-                    badges.scheduleRefresh()
-                } else if app.activationPolicy == .regular, pid != getpid() {
+                if app.activationPolicy == .regular, pid != getpid() {
                     if runningApps[pid] == nil, let entry = windowlessEntry(for: app) {
                         runningApps[pid] = entry
                     }
@@ -512,6 +521,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let full = needsFullScan
         needsFullScan = false
         let candidates: [NSRunningApplication]
+        var layoutDirty = false
         if full {
             applications.removeAll()
             runningApps.removeAll()
@@ -520,22 +530,26 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             arrangement = nil
             candidates = NSWorkspace.shared.runningApplications
         } else {
-            // An activation can also change the previous owner's focus.
+            // An activation can also change the previous owner's focus, and a Catalyst
+            // app can switch to BackgroundOnly before exiting.
             let previous = applications.values.filter(\.active).map(\.pid)
-            candidates = changed.union(previous).compactMap { NSRunningApplication(processIdentifier: $0) }
+            let inspect = changed.union(previous).union(runningApps.keys)
+            var found: [NSRunningApplication] = []
+            found.reserveCapacity(inspect.count)
+            for pid in inspect {
+                if let app = NSRunningApplication(processIdentifier: pid) {
+                    found.append(app)
+                } else if removeTerminated(pid, redraw: false) {
+                    layoutDirty = true
+                }
+            }
+            candidates = found
         }
         for app in candidates {
             let pid = app.processIdentifier
             guard pid != getpid(), app.activationPolicy == .regular, !app.isTerminated
             else {
-                applications[pid] = nil
-                if windows.contains(where: { $0.pid == pid }) {
-                    windows.removeAll { $0.pid == pid }
-                    arrangement = nil
-                }
-                if runningApps.removeValue(forKey: pid) != nil { arrangement = nil }
-                bundleIDs[pid] = nil
-                launchDates[pid] = nil
+                if removeTerminated(pid, redraw: false) { layoutDirty = true }
                 continue
             }
             applications[pid] =
@@ -547,11 +561,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if runningApps[pid] == nil, let entry = windowlessEntry(for: app) {
                 runningApps[pid] = entry
                 arrangement = nil
+                layoutDirty = true
             }
             if launchDates[pid] == nil { launchDates[pid] = app.launchDate ?? .distantPast }
             if bundleIDs[pid] != app.bundleIdentifier {
                 bundleIDs[pid] = app.bundleIdentifier
                 arrangement = nil
+                layoutDirty = true
             }
         }
         updateActivity()
@@ -562,6 +578,40 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             scheduleMemoryRelief(after: 4.0)
         }
         monitor.scan(Array(applications.values), full: full, changed: changed)
+        if layoutDirty { drawBars() }
+    }
+
+    private func isTracked(_ pid: pid_t) -> Bool {
+        runningApps[pid] != nil || applications[pid] != nil || bundleIDs[pid] != nil
+            || windows.contains { $0.pid == pid }
+    }
+
+    // Drop this process's windows synchronously before clearing bundleIDs or
+    // redrawing; monitor.remove(pid) publishes asynchronously and a stale window
+    // without a bundle ID would briefly duplicate a pinned launcher for one frame.
+    @discardableResult
+    private func removeTerminated(_ pid: pid_t, redraw: Bool = true) -> Bool {
+        applications[pid] = nil
+        let removedWindows = windows.contains { $0.pid == pid }
+        if removedWindows {
+            windows.removeAll { $0.pid == pid }
+            arrangement = nil
+            let live = Set(windows.map(\.element))
+            fitting.async { self.fitter.prune(keeping: live) }
+        }
+        bundleIDs[pid] = nil
+        launchDates[pid] = nil
+        let removedRunning = runningApps.removeValue(forKey: pid) != nil
+        if removedRunning { arrangement = nil }
+        let changed = removedWindows || removedRunning
+        if redraw {
+            badges.scheduleRefresh()
+            updateActivity()
+            trimIcons()
+            monitor.remove(pid)
+            if changed { drawBars() }
+        }
+        return changed
     }
 
     // Workspace events also cover apps that have no AX windows to publish.
