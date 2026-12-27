@@ -28,3 +28,14 @@ The first probe opens and closes 30 unpinned AppKit windows in one process with 
 The title probe changes one window's title 200 times at 20 Hz. With `--many`, it opens 12 background windows and changes one title 600 times at the same rate. The probe prints PaneDock's CPU time for each 100 changes and a total that includes a 3.3-second settling period. It also counts Accessibility title reads per window, with the changing window first. Compare the same mode across builds. Other apps can affect CPU time, and other Accessibility clients can read the test windows too.
 
 For idle CPU, read `ps -p "$(pgrep -x PaneDock)" -o time=` twice, 90 seconds apart, without running either probe or interacting with the bar. Divide the increase in seconds by 90 and multiply by 100 for the percentage of one core.
+
+## Measure memory
+
+Run this probe alongside the installed app. It samples memory from a separate process for the requested number of seconds.
+
+```sh
+swiftc -O Scripts/MeasureMemory.swift -o .build/MeasureMemory
+.build/MeasureMemory "$(pgrep -x PaneDock)" 60
+```
+
+Compare physical footprint after the same sequence of actions on each build. Include opening the settings menu, hovering over icons and switching windows. Resident memory also counts pages macOS can reclaim or share. The lifetime peak goes back to app launch, so a peak already present in the first sample may predate the test. The probe checks every 50 ms and prints once a second and whenever it sees a new peak. A short spike can end between samples.

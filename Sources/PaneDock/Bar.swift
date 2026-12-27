@@ -186,7 +186,14 @@ private final class Tile: NSButton {
     var invoke: (() -> Void)?
     var middleClick: (() -> Void)?
     var contextMenu: (() -> NSMenu?)?
-    var dropURL: URL?
+    var launcherURL: URL?
+    // Resolve a running app only when handling a file drag. Looking up its
+    // bundle URL for every visible window on every layout creates temporary
+    // objects even on a simple focus change.
+    private var dropURL: URL? {
+        guard let item else { return launcherURL }
+        return NSRunningApplication(processIdentifier: item.pid)?.bundleURL
+    }
     weak var label: HoverLabel?
     var edgeBottomInset: CGFloat = 0 {
         didSet { if oldValue != edgeBottomInset { updateTrackingAreas() } }
@@ -416,8 +423,10 @@ private final class Tile: NSButton {
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        guard dropURL != nil,
-            sender.draggingPasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
+        guard
+            sender.draggingPasteboard.canReadObject(
+                forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]),
+            dropURL != nil
         else { return [] }
         dragHover = true
         return .copy
@@ -450,7 +459,7 @@ private final class Tile: NSButton {
         invoke = nil
         middleClick = nil
         contextMenu = nil
-        dropURL = nil
+        launcherURL = nil
         item = nil
         isLauncher = false
         hint = nil
@@ -790,7 +799,7 @@ final class Bar {
         tile.label = hoverLabel
         tile.bar = self
         tile.slot = IconSlot(pin: app.id)
-        tile.dropURL = app.url
+        tile.launcherURL = app.url
         tile.hint = HoverText(name: app.name)
         tile.updateLauncher(activity.indicator(for: app.id))
         let open = { [weak self, weak tile] in
@@ -975,7 +984,6 @@ final class Bar {
             let icon = iconCache.windowIcon(for: item.pid, size: style.icon)
             tile.bar = self
             tile.slot = IconSlot(window: item, bundleIDs: bundleIDs)
-            tile.dropURL = NSRunningApplication(processIdentifier: item.pid)?.bundleURL
             tile.update(item, compact: compact, badge: badge, icon: icon, style: style)
             tile.invoke = { [weak self] in self?.choose?(item) }
             tile.middleClick = { [weak self] in self?.close?(item) }
