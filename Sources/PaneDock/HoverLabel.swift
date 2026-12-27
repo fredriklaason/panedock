@@ -4,13 +4,15 @@ struct HoverText: Equatable {
     let name: String
     let title: String?
 
-    init(name: String, title: String? = nil) {
-        self.name = name
+    init(name: String, title: String? = nil, notification: String? = nil) {
+        self.name = notification.map { "\(name) (\($0))" } ?? name
         self.title = title
     }
 
-    init(window: Window, number: Int?) {
-        name = window.appName + (number.map { " · \($0)" } ?? "") + (window.minimized ? " · Minimized" : "")
+    init(window: Window, number: Int?, notification: String? = nil) {
+        let base = window.appName + (number.map { " · \($0)" } ?? "")
+        let withBadge = notification.map { "\(base) (\($0))" } ?? base
+        name = withBadge + (window.minimized ? " · Minimized" : "")
         title = window.title == window.appName ? nil : window.title
     }
 

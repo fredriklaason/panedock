@@ -27,6 +27,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         label: "PaneDock.fitting", qos: .userInitiated, autoreleaseFrequency: .workItem)
     private let monitor = WindowMonitor()
     private let fitter = WindowFitter()
+    private let badges = DockBadges()
     private var resizeWork: DispatchWorkItem?
     private var resizing = Set<pid_t>()
     private let pins = PinStore()
@@ -56,6 +57,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var allDisplays: Bool { preferences.bool(forKey: "allDisplays") }
     private var perDisplayWindows: Bool { preferences.bool(forKey: "perDisplayWindows") }
     private var glassBar: Bool { preferences.bool(forKey: "glassBar") }
+    private var showBadges: Bool { !preferences.bool(forKey: "hideBadges") }
     private var clickToMinimize: Bool { preferences.bool(forKey: "clickToMinimize") }
     private var launchesAtLogin: Bool { SMAppService.mainApp.status == .enabled }
 
@@ -80,6 +82,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.drawBars()
         }
         monitor.onChange = { [weak self] windows, fresh in self?.received(windows, fresh: fresh) }
+        badges.onChange = { [weak self] next in
+            guard let self else { return }
+            for bar in self.bars { bar.updateBadges(next) }
+        }
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         status.button?.image = NSImage(
             systemSymbolName: "rectangle.split.3x1", accessibilityDescription: "PaneDock")
@@ -92,7 +98,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             NSWorkspace.didActivateApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification,
             NSWorkspace.didHideApplicationNotification, NSWorkspace.didUnhideApplicationNotification,
             NSWorkspace.didTerminateApplicationNotification, NSWorkspace.didLaunchApplicationNotification,
-            NSWorkspace.didWakeNotification,
+            NSWorkspace.didWakeNotification, NSWorkspace.willSleepNotification,
+            NSWorkspace.screensDidSleepNotification, NSWorkspace.screensDidWakeNotification,
         ] {
             space.addObserver(self, selector: #selector(workspaceChanged(_:)), name: name, object: nil)
         }
@@ -102,14 +109,20 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         trusted = AXIsProcessTrusted()
         if !trusted || !hidesDock { dock.setHidden(false) }
         configurePermissionCheck()
+        updateBadgesActive()
         refresh()
         if !trusted { showSetup() }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         terminating = true
+        badges.setActive(false)
         fitting.sync { self.fitter.restoreAll() }
         dock.setHidden(false)
+    }
+
+    private func updateBadgesActive() {
+        badges.setActive(trusted && !hidden && !terminating && showBadges)
     }
 
     private func configurePermissionCheck() {
@@ -123,6 +136,17 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func workspaceChanged(_ note: Notification) {
+        switch note.name {
+        case NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification:
+            badges.setPaused(true)
+            return
+        case NSWorkspace.screensDidWakeNotification:
+            badges.setPaused(false)
+            return
+        case NSWorkspace.didWakeNotification:
+            badges.setPaused(false)
+        default: break
+        }
         let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
         if let app {
             switch note.name {
@@ -133,6 +157,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     bundleIDs[app.processIdentifier] = nil
                     launchDates[app.processIdentifier] = nil
                     hiddenApps[app.processIdentifier] = nil
+                    badges.scheduleRefresh()
                 } else if app.activationPolicy == .regular, let entry = PinnedApp.from(app) {
                     hiddenApps[app.processIdentifier] = entry
                     arrangement = nil
@@ -143,8 +168,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return
             case NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didUnhideApplicationNotification:
                 if hiddenApps.removeValue(forKey: app.processIdentifier) != nil { arrangement = nil }
+                if note.name == NSWorkspace.didLaunchApplicationNotification { badges.scheduleRefresh() }
                 followLaunch(app)
                 return
+            case NSWorkspace.didActivateApplicationNotification:
+                badges.scheduleRefresh()
             default: break
             }
         }
@@ -282,6 +310,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             add("Icons Only", #selector(toggleIcons), checked: compact)
             add("Frosted Glass", #selector(toggleGlass), checked: glassBar)
+            add("Show Notification Badges", #selector(toggleBadges), checked: showBadges)
             add("Click Active Window to Minimize", #selector(toggleClickToMinimize), checked: clickToMinimize)
             add("Show on All Displays", #selector(toggleDisplays), checked: allDisplays)
             if allDisplays {
@@ -368,6 +397,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         preferences.set(!glassBar, forKey: "glassBar")
         drawBars()
     }
+    @objc private func toggleBadges() {
+        preferences.set(showBadges, forKey: "hideBadges")
+        updateBadgesActive()
+    }
     @objc private func toggleClickToMinimize() {
         preferences.set(!clickToMinimize, forKey: "clickToMinimize")
     }
@@ -397,6 +430,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             resizing.removeAll()
             fitting.async { self.fitter.restoreAll() }
         }
+        updateBadgesActive()
         drawBars()
         refresh()
     }
@@ -408,6 +442,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             needsFullScan = true
             trusted = allowed
             configurePermissionCheck()
+            updateBadgesActive()
             if allowed {
                 setup?.close()
             } else {
@@ -464,7 +499,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         updateActivity()
-        if full { trimIcons() }
+        if full {
+            trimIcons()
+            badges.seed(pins: pins.apps, running: candidates)
+            badges.scheduleRefresh(after: 0.4)
+        }
         monitor.scan(Array(applications.values), full: full, changed: changed)
     }
 
@@ -608,6 +647,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let bar = Bar(iconCache: iconCache)
                 bar.pinStore = pins
                 bar.updateActivity(activity)
+                bar.updateBadges(badges.values)
                 bar.close = { [weak self] in self?.close($0) }
                 bar.minimize = { [weak self] in self?.minimize($0) }
                 bar.newWindow = { [weak self] in self?.openNewWindow(for: $0) }

@@ -243,10 +243,12 @@ private final class Tile: NSButton {
     }
     private var item: Window?
     private var isLauncher = false
+    private var launcherName: String?
     private var icon: IconCache.Entry?
     private var compact = false
     private var style = BarStyle()
     private var badge: Int?
+    private var notification: String?
     private var hover = false { didSet { if oldValue != hover { updatePill(animated: true) } } }
     private var dragHover = false { didSet { if oldValue != dragHover { updatePill(animated: true) } } }
     private var indicator = ActivityIndicator.none { didSet { if oldValue != indicator { updatePill(animated: false) } } }
@@ -265,6 +267,8 @@ private final class Tile: NSButton {
     private static let minimizedBarColor = NSColor(white: 0.68, alpha: 1)
     private static let badgeFillColor = NSColor(white: 0.12, alpha: 1)
     private static let badgeStrokeColor = NSColor.white.withAlphaComponent(0.32)
+    private static let notificationFillColor = NSColor(srgbRed: 0.98, green: 0.24, blue: 0.22, alpha: 1)
+    private static let notificationStrokeColor = NSColor.black.withAlphaComponent(0.35)
     private static let style: NSParagraphStyle = {
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineBreakMode = .byTruncatingMiddle
@@ -307,12 +311,28 @@ private final class Tile: NSButton {
     func updateLauncher(_ state: ActivityIndicator) {
         guard state != indicator else { return }
         indicator = state
-        if let name = hint?.name {
-            hint = HoverText(name: name, title: state == .none ? nil : state.rawValue)
-        }
+        refreshLauncherHint()
         launchReset?.cancel()
         launching = false
         needsDisplay = true
+    }
+
+    func updateNotification(_ value: String?) {
+        guard value != notification else { return }
+        notification = value
+        if let item {
+            hint = HoverText(window: item, number: badge, notification: notification)
+        } else if isLauncher {
+            refreshLauncherHint()
+        }
+        needsDisplay = true
+    }
+
+    private func refreshLauncherHint() {
+        guard let launcherName else { return }
+        hint = HoverText(
+            name: launcherName, title: indicator == .none ? nil : indicator.rawValue,
+            notification: notification)
     }
 
     func launch(_ app: PinnedApp, started: @escaping (NSRunningApplication) -> Void) {
@@ -327,11 +347,13 @@ private final class Tile: NSButton {
         }
     }
 
-    func configureLauncher(icon: IconCache.Entry?, style: BarStyle) {
+    func configureLauncher(name: String, icon: IconCache.Entry?, style: BarStyle) {
         isLauncher = true
+        launcherName = name
         self.icon = icon
         self.style = style
         image = icon?.image
+        refreshLauncherHint()
         needsDisplay = true
     }
 
@@ -531,10 +553,12 @@ private final class Tile: NSButton {
         launcherURL = nil
         item = nil
         isLauncher = false
+        launcherName = nil
         hint = nil
         icon = nil
         image = nil
         badge = nil
+        notification = nil
         hover = false
         dragHover = false
         launching = false
@@ -542,18 +566,22 @@ private final class Tile: NSButton {
         isHighlighted = false
     }
 
-    func update(_ window: Window, compact: Bool, badge: Int?, icon: IconCache.Entry?, style: BarStyle) {
+    func update(
+        _ window: Window, compact: Bool, badge: Int?, notification: String?, icon: IconCache.Entry?,
+        style: BarStyle
+    ) {
         isLauncher = false
+        launcherName = nil
         if let item, item.matches(window), item.appName == window.appName,
             item.focused == window.focused, item.minimized == window.minimized,
-            self.compact == compact, self.badge == badge, self.style == style,
-            self.icon?.cgImage === icon?.cgImage
+            self.compact == compact, self.badge == badge, self.notification == notification,
+            self.style == style, self.icon?.cgImage === icon?.cgImage
         {
             if item.title == window.title { return }
             if compact {
                 // The title only appears in the hover label and accessibility text.
                 self.item = window
-                hint = HoverText(window: window, number: badge)
+                hint = HoverText(window: window, number: badge, notification: notification)
                 return
             }
         }
@@ -564,8 +592,29 @@ private final class Tile: NSButton {
         self.compact = compact
         self.icon = icon
         self.badge = badge
-        hint = HoverText(window: window, number: badge)
+        self.notification = notification
+        hint = HoverText(window: window, number: badge, notification: notification)
         needsDisplay = true
+    }
+
+    private func drawNotificationBadge(around iconRect: NSRect, avoidTopRight: Bool) {
+        guard let notification else { return }
+        let text = notification as NSString
+        let size = text.size(withAttributes: Self.badgeAttrs)
+        let width = max(15, ceil(size.width) + 8)
+        let x =
+            avoidTopRight
+            ? max(1, iconRect.minX - 3)
+            : min(bounds.width - width - 1, iconRect.maxX - width + 4)
+        let rect = NSRect(x: x, y: 1, width: width, height: 15)
+        Self.notificationFillColor.setFill()
+        let path = NSBezierPath(roundedRect: rect, xRadius: 7.5, yRadius: 7.5)
+        path.fill()
+        Self.notificationStrokeColor.setStroke()
+        path.stroke()
+        text.draw(
+            at: NSPoint(x: rect.minX + floor((rect.width - size.width) / 2), y: rect.minY + 1),
+            withAttributes: Self.badgeAttrs)
     }
 
     private func drawIcon(_ entry: IconCache.Entry?, in rect: NSRect, alpha: CGFloat) {
@@ -608,6 +657,7 @@ private final class Tile: NSButton {
                 let iconRect = NSRect(
                     x: x, y: 5 + (isHighlighted ? 1 : 0), width: style.icon, height: style.icon)
                 drawIcon(icon, in: iconRect, alpha: 1)
+                drawNotificationBadge(around: iconRect, avoidTopRight: false)
             } else {
                 super.draw(dirtyRect)
             }
@@ -631,6 +681,7 @@ private final class Tile: NSButton {
             path.stroke()
             text.draw(at: NSPoint(x: rect.minX + 4, y: 3), withAttributes: Self.badgeAttrs)
         }
+        drawNotificationBadge(around: iconRect, avoidTopRight: badge != nil)
         guard !compact else { return }
         let secondary = item.minimized ? "Minimized" : item.appName
         let twoLines = item.title != secondary && style.icon >= 30
@@ -738,6 +789,7 @@ final class Bar {
     private var tiles: [Tile] = []
     private var spare: [Tile] = []
     private var activity = AppActivity()
+    private var badges: [String: String] = [:]
     private var launchers: [String: Tile] = [:]
     private var launcherIDs: [String] = []
     private var more: Tile?
@@ -859,6 +911,24 @@ final class Bar {
         }
     }
 
+    // Update only tiles whose notification badge changed, without re-laying out the bar.
+    func updateBadges(_ next: [String: String]) {
+        guard next != badges else { return }
+        badges = next
+        for (id, tile) in launchers {
+            tile.updateNotification(next[id])
+        }
+        var badgedApps = Set<String>()
+        for tile in tiles {
+            guard let app = tile.slot?.app, !app.hasPrefix("pid:") else {
+                tile.updateNotification(nil)
+                continue
+            }
+            let badge = badgedApps.insert(app).inserted ? next[app] : nil
+            tile.updateNotification(badge)
+        }
+    }
+
     fileprivate func windowMenu(for item: Window) -> NSMenu {
         let app = NSRunningApplication(processIdentifier: item.pid)
         let pin = app.flatMap(PinnedApp.from)
@@ -894,7 +964,10 @@ final class Bar {
             let running = NSRunningApplication.runningApplications(withBundleIdentifier: app.id).first
             return TileMenu(name: app.name, running: running, open: open, pin: self?.pinAction(app))
         }
-        tile.configureLauncher(icon: iconCache.launcherIcon(for: app, size: style.icon, scale: scale), style: style)
+        tile.configureLauncher(
+            name: app.name, icon: iconCache.launcherIcon(for: app, size: style.icon, scale: scale),
+            style: style)
+        tile.updateNotification(badges[app.id])
         tile.invoke = open
         return tile
     }
@@ -948,7 +1021,9 @@ final class Bar {
             let tile = index < layout.visiblePins ? launchers[pins[index].id] : more
             if index < layout.visiblePins, let tile, tile.image?.size.width != style.icon {
                 tile.configureLauncher(
-                    icon: iconCache.launcherIcon(for: pins[index], size: style.icon, scale: scale), style: style)
+                    name: pins[index].name,
+                    icon: iconCache.launcherIcon(for: pins[index], size: style.icon, scale: scale),
+                    style: style)
             }
             tile?.edgeBottomInset = bottomInset
             let box = NSRect(x: x + 1, y: bottomInset + 7, width: style.slot - 2, height: style.tileHeight)
@@ -1065,6 +1140,7 @@ final class Bar {
             keys.append(key)
             numbers.append(nextNumber)
         }
+        var badgedApps = Set<String>()
         for (slot, index) in layout.range.enumerated() {
             let item = windows[index]
             let tile = tiles[slot]
@@ -1073,11 +1149,15 @@ final class Bar {
             if tile.frame != box { tile.frame = box }
             tile.edgeBottomInset = bottomInset
             let badge = counts[keys[index]]! > 1 ? numbers[index] : nil
+            let bundleID = bundleIDs[item.pid]
+            let notification =
+                bundleID.flatMap { id in badgedApps.insert(id).inserted ? badges[id] : nil }
             let icon = iconCache.windowIcon(
-                for: item.pid, bundleID: bundleIDs[item.pid], size: style.icon, scale: scale)
+                for: item.pid, bundleID: bundleID, size: style.icon, scale: scale)
             tile.bar = self
             tile.slot = IconSlot(window: item, bundleIDs: bundleIDs)
-            tile.update(item, compact: compact, badge: badge, icon: icon, style: style)
+            tile.update(
+                item, compact: compact, badge: badge, notification: notification, icon: icon, style: style)
         }
         if !panel.isVisible { panel.orderFrontRegardless() }
     }
