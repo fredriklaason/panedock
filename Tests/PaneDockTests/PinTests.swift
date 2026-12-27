@@ -30,6 +30,65 @@ final class PinTests: XCTestCase {
         XCTAssertNil(getenv(key), "Pinned Electron apps must launch in GUI mode")
     }
 
+    func testAppsHostURLPrefersRunningSpotlightHostAndFallsBackToInstalled() {
+        let campo = URL(fileURLWithPath: "/System/Applications/Siri AI.app")
+        let spotlight = URL(fileURLWithPath: "/System/Library/CoreServices/Spotlight.app")
+
+        XCTAssertEqual(
+            PinnedApp.appsHostURL(
+                running: { $0 == "com.apple.Spotlight" ? spotlight : nil },
+                installed: { $0 == "com.apple.campo" ? campo : spotlight }),
+            spotlight)
+        XCTAssertEqual(
+            PinnedApp.appsHostURL(
+                running: { $0 == "com.apple.campo" ? campo : nil },
+                installed: { _ in spotlight }),
+            campo)
+        XCTAssertEqual(
+            PinnedApp.appsHostURL(
+                running: { _ in nil },
+                installed: { $0 == "com.apple.campo" ? campo : spotlight }),
+            campo)
+        XCTAssertEqual(
+            PinnedApp.appsHostURL(
+                running: { _ in nil },
+                installed: { $0 == "com.apple.Spotlight" ? spotlight : nil }),
+            spotlight)
+        XCTAssertNil(PinnedApp.appsHostURL(running: { _ in nil }, installed: { _ in nil }))
+    }
+
+    func testBackgroundAgentsAreExcludedFromWindowlessRunningApps() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("panedock-agent-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+
+        func makeBundle(_ name: String, plist: [String: Any]) throws -> URL {
+            let app = root.appendingPathComponent("\(name).app", isDirectory: true)
+            let contents = app.appendingPathComponent("Contents", isDirectory: true)
+            try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+            let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            try data.write(to: contents.appendingPathComponent("Info.plist"))
+            return app
+        }
+
+        let uiElement = try makeBundle(
+            "Agent", plist: ["CFBundleIdentifier": "test.agent.ui", "LSUIElement": true])
+        let uiElementString = try makeBundle(
+            "AgentString", plist: ["CFBundleIdentifier": "test.agent.str", "LSUIElement": "1"])
+        let backgroundOnly = try makeBundle(
+            "Daemon", plist: ["CFBundleIdentifier": "test.agent.bg", "LSBackgroundOnly": true])
+        let normal = try makeBundle("Normal", plist: ["CFBundleIdentifier": "test.normal.app"])
+
+        XCTAssertTrue(PinnedApp.isBackgroundAgent(bundleID: "test.agent.ui", bundleURL: uiElement))
+        XCTAssertTrue(PinnedApp.isBackgroundAgent(bundleID: "test.agent.str", bundleURL: uiElementString))
+        XCTAssertTrue(PinnedApp.isBackgroundAgent(bundleID: "test.agent.bg", bundleURL: backgroundOnly))
+        XCTAssertTrue(PinnedApp.isBackgroundAgent(bundleID: "com.apple.campo", bundleURL: normal))
+        XCTAssertTrue(PinnedApp.isBackgroundAgent(bundleID: "com.apple.Spotlight", bundleURL: normal))
+        XCTAssertFalse(PinnedApp.isBackgroundAgent(bundleID: "test.normal.app", bundleURL: normal))
+        XCTAssertFalse(PinnedApp.isBackgroundAgent(bundleID: finder.id, bundleURL: finder.url))
+    }
+
     func testImportedPinsRespectExistingExclusionsAndReenableWithoutDuplication() throws {
         let prefs = try isolatedPreferences()
         prefs.set([finder.id], forKey: "excludedPins")

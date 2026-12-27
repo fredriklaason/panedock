@@ -12,8 +12,7 @@ struct BarStyle: Equatable {
     var height: CGFloat { icon + 24 }
     var tileHeight: CGFloat { height - 14 }
     var slot: CGFloat { icon + 16 + gap }
-    var edge: CGFloat { 6 }
-    var reserved: CGFloat { height + edge * 2 }
+    var reserved: CGFloat { height }
 }
 
 struct BarLayout {

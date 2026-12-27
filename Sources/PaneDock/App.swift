@@ -11,6 +11,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var permissionTimer: Timer?
     private var applications: [pid_t: Application] = [:]
     private var runningApps: [pid_t: PinnedApp] = [:]
+    private var agentBundles: [String: Bool] = [:]
     private var bundleIDs: [pid_t: String] = [:]
     private var activity = AppActivity()
     private var launchDates: [pid_t: Date] = [:]
@@ -155,7 +156,17 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             case NSWorkspace.didTerminateApplicationNotification, NSWorkspace.didHideApplicationNotification:
                 let pid = app.processIdentifier
                 applications[pid] = nil
-                var needsRedraw = false
+                // Drop this process's windows synchronously before clearing bundleIDs or
+                // redrawing; monitor.remove(pid) publishes asynchronously and a stale window
+                // without a bundle ID would briefly duplicate a pinned launcher for one frame.
+                let removedWindows = windows.contains { $0.pid == pid }
+                var needsRedraw = removedWindows
+                if removedWindows {
+                    windows.removeAll { $0.pid == pid }
+                    arrangement = nil
+                    let live = Set(windows.map(\.element))
+                    fitting.async { self.fitter.prune(keeping: live) }
+                }
                 // Running apps without visible windows stay reachable until they terminate.
                 if note.name == NSWorkspace.didTerminateApplicationNotification {
                     bundleIDs[pid] = nil
@@ -166,7 +177,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     }
                     badges.scheduleRefresh()
                 } else if app.activationPolicy == .regular, pid != getpid() {
-                    if runningApps[pid] == nil, let entry = PinnedApp.from(app) {
+                    if runningApps[pid] == nil, let entry = windowlessEntry(for: app) {
                         runningApps[pid] = entry
                     }
                     arrangement = nil
@@ -181,7 +192,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let pid = app.processIdentifier
                 if note.name == NSWorkspace.didLaunchApplicationNotification {
                     if app.activationPolicy == .regular, pid != getpid() {
-                        if runningApps[pid] == nil, let entry = PinnedApp.from(app) {
+                        if runningApps[pid] == nil, let entry = windowlessEntry(for: app) {
                             runningApps[pid] = entry
                             if launchDates[pid] == nil { launchDates[pid] = app.launchDate ?? Date() }
                             if let id = app.bundleIdentifier { bundleIDs[pid] = id }
@@ -518,6 +529,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard pid != getpid(), app.activationPolicy == .regular, !app.isTerminated
             else {
                 applications[pid] = nil
+                if windows.contains(where: { $0.pid == pid }) {
+                    windows.removeAll { $0.pid == pid }
+                    arrangement = nil
+                }
                 if runningApps.removeValue(forKey: pid) != nil { arrangement = nil }
                 bundleIDs[pid] = nil
                 launchDates[pid] = nil
@@ -529,7 +544,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 : Application(
                     pid: pid, name: app.localizedName ?? "Window", active: app.isActive,
                     bundleID: app.bundleIdentifier)
-            if runningApps[pid] == nil, let entry = PinnedApp.from(app) {
+            if runningApps[pid] == nil, let entry = windowlessEntry(for: app) {
                 runningApps[pid] = entry
                 arrangement = nil
             }
@@ -563,6 +578,18 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for pin in pins.apps where !pins.excluded.contains(pin.id) { keepBundles.insert(pin.id) }
         for running in runningApps.values { keepBundles.insert(running.id) }
         iconCache.retain(pids: Set(applications.keys), bundleIDs: keepBundles)
+    }
+
+    private func windowlessEntry(for app: NSRunningApplication) -> PinnedApp? {
+        guard let entry = PinnedApp.from(app) else { return nil }
+        let isAgent: Bool
+        if let cached = agentBundles[entry.id] {
+            isAgent = cached
+        } else {
+            isAgent = PinnedApp.isBackgroundAgent(bundleID: entry.id, bundleURL: entry.url)
+            agentBundles[entry.id] = isAgent
+        }
+        return isAgent ? nil : entry
     }
 
     private func runningAppEntries() -> [AppArrangement.RunningApp] {

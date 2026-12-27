@@ -116,68 +116,74 @@ final class IconCache {
     }
 }
 
-// GPU-composited bar pill with continuous corners, optional native glass,
-// Fitts's Law bottom-edge hit routing, and trackpad/wheel overflow paging.
+// GPU-composited bottom-docked shelf with continuous rounded top corners, optional
+// native glass, Fitts's Law bottom-edge hit routing, and trackpad/wheel overflow paging.
 private final class Surface: NSView {
-    private let pillLayer = CAGradientLayer()
+    private static let cornerRadius: CGFloat = 18
+    private static let topCorners: CACornerMask = [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
+    private let shelfLayer = CAGradientLayer()
     private var glassView: NSVisualEffectView?
     private var scrollAccumulator: CGFloat = 0
-    var bottomInset: CGFloat = 0 { didSet { if oldValue != bottomInset { layoutBackdrop() } } }
     var glass = false { didSet { if oldValue != glass { updateGlass() } } }
     var onPage: ((Int) -> Void)?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
-        pillLayer.colors = [
+        layer?.masksToBounds = true
+        shelfLayer.colors = [
             NSColor(srgbRed: 0.195, green: 0.205, blue: 0.234, alpha: 0.99).cgColor,
             NSColor(srgbRed: 0.105, green: 0.112, blue: 0.135, alpha: 0.99).cgColor,
         ]
-        pillLayer.startPoint = CGPoint(x: 0.5, y: 1)
-        pillLayer.endPoint = CGPoint(x: 0.5, y: 0)
-        pillLayer.cornerRadius = 19
-        pillLayer.cornerCurve = .continuous
-        pillLayer.borderWidth = 1
-        pillLayer.borderColor = NSColor.white.withAlphaComponent(0.20).cgColor
-        layer?.addSublayer(pillLayer)
+        shelfLayer.startPoint = CGPoint(x: 0.5, y: 1)
+        shelfLayer.endPoint = CGPoint(x: 0.5, y: 0)
+        shelfLayer.cornerRadius = Self.cornerRadius
+        shelfLayer.cornerCurve = .continuous
+        shelfLayer.maskedCorners = Self.topCorners
+        shelfLayer.borderWidth = 1
+        shelfLayer.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+        layer?.addSublayer(shelfLayer)
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
-    private var pillFrame: NSRect {
-        NSRect(x: 0, y: bottomInset, width: bounds.width, height: max(0, bounds.height - bottomInset))
+    // Extend 2 pt below y = 0 so the bottom border stroke is clipped off at the screen
+    // edge while the top and side highlight borders flow smoothly around the top corners.
+    private var shelfFrame: NSRect {
+        NSRect(x: 0, y: -2, width: bounds.width, height: bounds.height + 2)
     }
 
     private func updateGlass() {
         if glass {
             if glassView == nil {
-                let effect = NSVisualEffectView(frame: pillFrame)
+                let effect = NSVisualEffectView(frame: shelfFrame)
                 effect.material = .hudWindow
                 effect.blendingMode = .behindWindow
                 effect.state = .active
                 effect.wantsLayer = true
-                effect.layer?.cornerRadius = 19
+                effect.layer?.cornerRadius = Self.cornerRadius
                 effect.layer?.cornerCurve = .continuous
+                effect.layer?.maskedCorners = Self.topCorners
                 effect.layer?.borderWidth = 1
                 effect.layer?.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
                 effect.layer?.masksToBounds = true
                 addSubview(effect, positioned: .below, relativeTo: subviews.first)
                 glassView = effect
             }
-            pillLayer.isHidden = true
+            shelfLayer.isHidden = true
         } else {
             glassView?.removeFromSuperview()
             glassView = nil
-            pillLayer.isHidden = false
+            shelfLayer.isHidden = false
         }
         layoutBackdrop()
     }
 
     private func layoutBackdrop() {
-        let frame = pillFrame
+        let frame = shelfFrame
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        pillLayer.frame = frame
+        shelfLayer.frame = frame
         CATransaction.commit()
         if let glassView, glassView.frame != frame { glassView.frame = frame }
     }
@@ -298,9 +304,6 @@ private final class Tile: NSButton {
         return NSRunningApplication(processIdentifier: item.pid)?.bundleURL
     }
     weak var label: HoverLabel?
-    var edgeBottomInset: CGFloat = 0 {
-        didSet { if oldValue != edgeBottomInset { updateTrackingAreas() } }
-    }
     var hint: HoverText? {
         didSet {
             setAccessibilityLabel(hint?.description)
@@ -399,7 +402,7 @@ private final class Tile: NSButton {
             guard let self else { return }
             if let running {
                 started(running)
-                if running.isFinishedLaunching {
+                if running.isFinishedLaunching || running.isTerminated || running.activationPolicy != .regular {
                     let finish = DispatchWorkItem { [weak self] in self?.launching = false }
                     self.launchReset?.cancel()
                     self.launchReset = finish
@@ -544,8 +547,7 @@ private final class Tile: NSButton {
         if event.buttonNumber == 2, let item {
             isHighlighted = false
             let point = convert(event.locationInWindow, from: nil)
-            let expanded = NSRect(
-                x: 0, y: -7, width: bounds.width, height: bounds.height + 14 + edgeBottomInset)
+            let expanded = NSRect(x: 0, y: -8, width: bounds.width, height: bounds.height + 14)
             if expanded.contains(point) {
                 flashClick()
                 bar?.close?(item)
@@ -584,10 +586,8 @@ private final class Tile: NSButton {
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let tracking { removeTrackingArea(tracking) }
-        // Extend hover tracking to the top and bottom edges of the bar (including the
-        // screen-edge apron) without polling or mouseMoved events.
-        let rect = NSRect(
-            x: 0, y: -7, width: bounds.width, height: bounds.height + 14 + edgeBottomInset)
+        // Extend hover tracking to the top rim and bottom screen edge without polling.
+        let rect = NSRect(x: 0, y: -8, width: bounds.width, height: bounds.height + 14)
         let area = NSTrackingArea(
             rect: rect, options: [.activeAlways, .mouseEnteredAndExited], owner: self)
         addTrackingArea(area)
@@ -1114,8 +1114,7 @@ final class Bar {
     }
 
     private func displayPins(
-        _ pins: [PinnedApp], layout: BarLayout, style: BarStyle, separate: Bool,
-        bottomInset: CGFloat, scale: CGFloat
+        _ pins: [PinnedApp], layout: BarLayout, style: BarStyle, separate: Bool, scale: CGFloat
     ) {
         let sameIDs = pins.count == launcherIDs.count && zip(pins, launcherIDs).allSatisfy { $0.id == $1 }
         if !sameIDs || launchers.count != layout.visiblePins {
@@ -1166,8 +1165,7 @@ final class Bar {
                     icon: iconCache.launcherIcon(for: pins[index], size: style.icon, scale: scale),
                     style: style)
             }
-            tile?.edgeBottomInset = bottomInset
-            let box = NSRect(x: x + 1, y: bottomInset + 7, width: style.slot - 2, height: style.tileHeight)
+            let box = NSRect(x: x + 1, y: 6, width: style.slot - 2, height: style.tileHeight)
             if tile?.frame != box { tile?.frame = box }
         }
         if separate && !pins.isEmpty && layout.count > 0 {
@@ -1177,7 +1175,7 @@ final class Bar {
                 surface.addSubview(separator)
             }
             separator.frame = NSRect(
-                x: 8 + layout.pinWidth - 7, y: bottomInset + 14, width: 1, height: style.height - 28)
+                x: 8 + layout.pinWidth - 7, y: 13, width: 1, height: style.height - 28)
         } else {
             separator.removeFromSuperview()
         }
@@ -1205,7 +1203,6 @@ final class Bar {
         // AppKit can keep the old Dock inset after auto-hide kicks in.
         let area = atScreenEdge ? screen.frame : screen.visibleFrame
         let scale = max(1, screen.backingScaleFactor)
-        let bottomInset = atScreenEdge ? style.edge : 0
         let layout = BarLayout(
             total: windows.count, available: area.width - 24, compact: compact, offset: offset,
             pins: pins.count, windowsBeforePins: windowsBeforePins, style: style)
@@ -1214,21 +1211,17 @@ final class Bar {
         totalWindows = windows.count
         hasOverflow = layout.overflow
         surface.glass = glass
-        surface.bottomInset = bottomInset
-        // Extend the transparent hit area to the very bottom edge of the screen
-        // while keeping the visual pill floating at style.edge.
         let frame = NSRect(
             x: floor(area.midX - layout.barWidth / 2),
-            y: atScreenEdge ? area.minY : area.minY + style.edge,
+            y: area.minY,
             width: layout.barWidth,
-            height: style.height + bottomInset)
+            height: style.height)
         if panel.frame != frame {
             hoverLabel.dismiss()
             panel.setFrame(frame, display: false)
         }
         displayPins(
-            pins, layout: layout, style: style, separate: windowsBeforePins == nil,
-            bottomInset: bottomInset, scale: scale)
+            pins, layout: layout, style: style, separate: windowsBeforePins == nil, scale: scale)
         while tiles.count > layout.count {
             let tile = tiles.removeLast()
             tile.recycle()
@@ -1253,9 +1246,8 @@ final class Bar {
                     iconCache.symbol(back ? "chevron.left" : "chevron.right", scale: scale), label: label)
                 surface.addSubview(button)
             }
-            button.edgeBottomInset = bottomInset
             button.frame = NSRect(
-                x: back ? layout.backOrigin : layout.barWidth - 36, y: bottomInset + 7, width: 28,
+                x: back ? layout.backOrigin : layout.barWidth - 36, y: 6, width: 28,
                 height: style.tileHeight)
             button.isEnabled = back ? offset > 0 : layout.range.upperBound < windows.count
             button.invoke = { [weak self] in
@@ -1285,9 +1277,8 @@ final class Bar {
             let item = windows[index]
             let tile = tiles[slot]
             let x = layout.windowOrigins[slot]
-            let box = NSRect(x: x + 1, y: bottomInset + 7, width: layout.width - 2, height: style.tileHeight)
+            let box = NSRect(x: x + 1, y: 6, width: layout.width - 2, height: style.tileHeight)
             if tile.frame != box { tile.frame = box }
-            tile.edgeBottomInset = bottomInset
             let badge = counts[keys[index]]! > 1 ? numbers[index] : nil
             let bundleID = bundleIDs[item.pid]
             let notification =

@@ -1,9 +1,50 @@
 import AppKit
 
 struct PinnedApp: Codable {
+    static let appsLauncherBundleID = "com.apple.apps.launcher"
+    static let appsBrowseURL = URL(string: "spotlight://apps")!
+    private static let appsHostBundleIDs = ["com.apple.campo", "com.apple.Spotlight"]
+
     let id: String
     let name: String
     let url: URL
+
+    private static func plistFlag(_ value: Any?) -> Bool {
+        if let bool = value as? Bool { return bool }
+        if let number = value as? NSNumber { return number.boolValue }
+        if let text = value as? String {
+            let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return normalized == "1" || normalized == "true" || normalized == "yes"
+        }
+        return false
+    }
+
+    // Background/UI-element system agents (such as Spotlight/Siri AI) can transiently
+    // adopt regular activation policy without visible windows and must not linger in
+    // the dock as windowless apps (where quitting them can disable Apps/Spotlight).
+    static func isBackgroundAgent(bundleID: String, bundleURL: URL) -> Bool {
+        if appsHostBundleIDs.contains(bundleID) { return true }
+        guard let info = Bundle(url: bundleURL)?.infoDictionary else { return false }
+        return plistFlag(info["LSUIElement"]) || plistFlag(info["LSBackgroundOnly"])
+    }
+
+    static func appsHostURL(
+        running: (String) -> URL? = { id in
+            NSRunningApplication.runningApplications(withBundleIdentifier: id)
+                .first { !$0.isTerminated }?.bundleURL
+        },
+        installed: (String) -> URL? = { id in
+            NSWorkspace.shared.urlForApplication(withBundleIdentifier: id)
+        }
+    ) -> URL? {
+        for hostID in appsHostBundleIDs {
+            if let url = running(hostID) { return url }
+        }
+        for hostID in appsHostBundleIDs {
+            if let url = installed(hostID) { return url }
+        }
+        return nil
+    }
 
     private static func resolve(_ id: String, preferred: URL?) -> URL? {
         if let url = preferred, url.isFileURL, url.pathExtension.lowercased() == "app",
@@ -55,6 +96,25 @@ struct PinnedApp: Codable {
     }
 
     func launch(completion: @escaping (NSRunningApplication?) -> Void) {
+        if id == Self.appsLauncherBundleID, let hostURL = Self.appsHostURL() {
+            // Apps.app forwards to Dock.app via CoreDockSendNotification, which fails
+            // when Dock was recently restarted (Spotlight reconnects with exponential
+            // backoff) or when the Spotlight host is not running. Open spotlight://apps
+            // directly on the active Spotlight host and fall back to Apps.app on error.
+            NSWorkspace.shared.open([Self.appsBrowseURL], withApplicationAt: hostURL, configuration: .init()) {
+                app, error in
+                if error != nil {
+                    self.openBundle(completion: completion)
+                    return
+                }
+                DispatchQueue.main.async { completion(app) }
+            }
+            return
+        }
+        openBundle(completion: completion)
+    }
+
+    private func openBundle(completion: @escaping (NSRunningApplication?) -> Void) {
         NSWorkspace.shared.openApplication(at: url, configuration: .init()) { app, error in
             DispatchQueue.main.async {
                 completion(app)

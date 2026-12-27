@@ -60,10 +60,10 @@ final class PaneDockTests: XCTestCase {
             clicks.removeAll()
             bar.display(items, screen: screen, compact: compact, atScreenEdge: true)
             let panel = try XCTUnwrap(
-                NSApp.windows.first { $0.isVisible && $0 is NSPanel && $0.frame.height == 66 })
+                NSApp.windows.first { $0.isVisible && $0 is NSPanel && $0.frame.height == 60 })
             XCTAssertFalse(panel.canBecomeKey)
             XCTAssertEqual(panel.frame.minY, screen.frame.minY)
-            XCTAssertEqual(panel.frame.maxY, screen.frame.minY + 66)
+            XCTAssertEqual(panel.frame.maxY, screen.frame.minY + 60)
             XCTAssertTrue(panel.styleMask.contains(.nonactivatingPanel))
             let content = try XCTUnwrap(panel.contentView)
             let buttons = content.subviews.compactMap { $0 as? NSButton }

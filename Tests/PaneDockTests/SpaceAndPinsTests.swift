@@ -14,10 +14,10 @@ final class SpaceAndPinsTests: XCTestCase {
 
     func testOnlyMaximizedAndFullHeightTiledWindowsOnTargetDisplayAreAdjusted() {
         let target = area(36)
-        XCTAssertEqual(target.fit(maximized)?.maxY, 1368)
-        XCTAssertEqual(target.fit(maximized.insetBy(dx: 8, dy: 8))?.maxY, 1368)
-        XCTAssertEqual(target.fit(CGRect(x: 0, y: 31, width: 1280, height: 1409))?.maxY, 1368)
-        XCTAssertEqual(target.fit(CGRect(x: 1280, y: 31, width: 1280, height: 1409))?.maxY, 1368)
+        XCTAssertEqual(target.fit(maximized)?.maxY, 1380)
+        XCTAssertEqual(target.fit(maximized.insetBy(dx: 8, dy: 8))?.maxY, 1380)
+        XCTAssertEqual(target.fit(CGRect(x: 0, y: 31, width: 1280, height: 1409))?.maxY, 1380)
+        XCTAssertEqual(target.fit(CGRect(x: 1280, y: 31, width: 1280, height: 1409))?.maxY, 1380)
         XCTAssertNil(target.fit(CGRect(x: 0, y: 31, width: 400, height: 1409)))
         XCTAssertNil(target.fit(maximized.offsetBy(dx: 2560, dy: 0)))
         XCTAssertNil(target.fit(screen))
@@ -26,7 +26,7 @@ final class SpaceAndPinsTests: XCTestCase {
             screen: screen.offsetBy(dx: 0, dy: 1440),
             visible: CGRect(x: 0, y: 1440, width: 2560, height: 1409), primaryTop: 1440,
             atScreenEdge: true, style: BarStyle())
-        XCTAssertEqual(above.fit(maximized.offsetBy(dx: 0, dy: -1440))?.maxY, -72)
+        XCTAssertEqual(above.fit(maximized.offsetBy(dx: 0, dy: -1440))?.maxY, -60)
     }
 
     func testCharacterCellRoundingAndRestoreAll() {
@@ -73,7 +73,7 @@ final class SpaceAndPinsTests: XCTestCase {
         update([area(60)])
         update([area(24)])
         update([])
-        XCTAssertEqual(writes.map(\.height), [1337, 1313, 1349, 1409])
+        XCTAssertEqual(writes.map(\.height), [1349, 1325, 1361, 1409])
         update([area(36)])
         window.frame = CGRect(x: 120, y: 32, width: 1300, height: 1120)
         update([area(60)])
@@ -115,13 +115,13 @@ final class SpaceAndPinsTests: XCTestCase {
             bar.display([], screen: screen, compact: true, atScreenEdge: true, pins: [pin], style: style)
             let panel = try XCTUnwrap(
                 NSApp.windows.first {
-                    $0.isVisible && $0 is NSPanel && $0.frame.height == style.height + style.edge
+                    $0.isVisible && $0 is NSPanel && $0.frame.height == style.height
                 })
             let button = try XCTUnwrap(panel.contentView?.subviews.compactMap { $0 as? NSButton }.first)
             XCTAssertEqual(button.accessibilityLabel(), "Finder")
             XCTAssertEqual(button.image?.size.width, style.icon)
             XCTAssertEqual(panel.frame.minY, screen.frame.minY)
-            XCTAssertEqual(panel.frame.maxY + style.edge, screen.frame.minY + style.reserved)
+            XCTAssertEqual(panel.frame.maxY, screen.frame.minY + style.reserved)
         }
     }
 }
