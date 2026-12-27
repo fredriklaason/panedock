@@ -15,6 +15,21 @@ final class PinTests: XCTestCase {
         id: "com.apple.finder", name: "Finder",
         url: URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app"))
 
+    @MainActor func testLaunchEnvironmentClearsInheritedElectronNodeMode() {
+        let key = "ELECTRON_RUN_AS_NODE"
+        let original = getenv(key).map { String(cString: $0) }
+        defer {
+            if let original {
+                setenv(key, original, 1)
+            } else {
+                unsetenv(key)
+            }
+        }
+        XCTAssertEqual(setenv(key, "1", 1), 0)
+        App.prepareLaunchEnvironment()
+        XCTAssertNil(getenv(key), "Pinned Electron apps must launch in GUI mode")
+    }
+
     func testImportedPinsRespectExistingExclusionsAndReenableWithoutDuplication() throws {
         let prefs = try isolatedPreferences()
         prefs.set([finder.id], forKey: "excludedPins")

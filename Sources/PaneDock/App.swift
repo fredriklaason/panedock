@@ -48,7 +48,14 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var compact: Bool { preferences.bool(forKey: "iconsOnly") }
     private var allDisplays: Bool { preferences.bool(forKey: "allDisplays") }
 
+    static func prepareLaunchEnvironment() {
+        // NSWorkspace can pass our environment to pinned apps. An Electron-based
+        // development tool may have started us in a Node helper environment.
+        unsetenv("ELECTRON_RUN_AS_NODE")
+    }
+
     @MainActor static func main() {
+        prepareLaunchEnvironment()
         let app = NSApplication.shared
         let delegate = App()
         app.setActivationPolicy(.accessory)
