@@ -5,15 +5,152 @@ private final class StripPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
-// A fixed surface needs no live sampling or blur of windows beneath the bar.
+// Share scale-cached app and launcher icons across all displays so hover and
+// repaint never re-enter IconServices.
+final class IconCache {
+    private var windows: [pid_t: NSImage] = [:]
+    private var launchers: [String: NSImage] = [:]
+
+    private static func rasterized(_ source: NSImage?, size: CGFloat) -> NSImage {
+        let dim = NSSize(width: size, height: size)
+        return NSImage(size: dim, flipped: false) { bounds in
+            guard let source else { return false }
+            source.draw(in: bounds, from: .zero, operation: .sourceOver, fraction: 1)
+            return true
+        }
+    }
+
+    func windowIcon(for pid: pid_t, size: CGFloat) -> NSImage {
+        if let existing = windows[pid], existing.size.width == size { return existing }
+        let source = NSRunningApplication(processIdentifier: pid)?.icon ?? NSApp.applicationIconImage
+        let image = Self.rasterized(source, size: size)
+        windows[pid] = image
+        return image
+    }
+
+    func launcherIcon(for app: PinnedApp, size: CGFloat) -> NSImage {
+        if let existing = launchers[app.id], existing.size.width == size { return existing }
+        let source = NSWorkspace.shared.icon(forFile: app.url.path)
+        let image = Self.rasterized(source, size: size)
+        launchers[app.id] = image
+        return image
+    }
+
+    func retainWindows(for running: Set<pid_t>) {
+        windows = windows.filter { running.contains($0.key) }
+    }
+
+    func retainLaunchers(for ids: Set<String>) {
+        launchers = launchers.filter { ids.contains($0.key) }
+    }
+}
+
+// GPU-composited bar pill with continuous corners, optional native glass,
+// Fitts's Law bottom-edge hit routing, and trackpad/wheel overflow paging.
 private final class Surface: NSView {
-    override func draw(_ dirtyRect: NSRect) {
-        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 19, yRadius: 19)
-        let top = NSColor(srgbRed: 0.195, green: 0.205, blue: 0.234, alpha: 0.99)
-        let bottom = NSColor(srgbRed: 0.105, green: 0.112, blue: 0.135, alpha: 0.99)
-        NSGradient(starting: top, ending: bottom)?.draw(in: path, angle: -90)
-        NSColor.white.withAlphaComponent(0.20).setStroke()
-        path.stroke()
+    private let pillLayer = CAGradientLayer()
+    private var glassView: NSVisualEffectView?
+    private var scrollAccumulator: CGFloat = 0
+    var bottomInset: CGFloat = 0 { didSet { if oldValue != bottomInset { layoutBackdrop() } } }
+    var glass = false { didSet { if oldValue != glass { updateGlass() } } }
+    var onPage: ((Int) -> Void)?
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        pillLayer.colors = [
+            NSColor(srgbRed: 0.195, green: 0.205, blue: 0.234, alpha: 0.99).cgColor,
+            NSColor(srgbRed: 0.105, green: 0.112, blue: 0.135, alpha: 0.99).cgColor,
+        ]
+        pillLayer.startPoint = CGPoint(x: 0.5, y: 1)
+        pillLayer.endPoint = CGPoint(x: 0.5, y: 0)
+        pillLayer.cornerRadius = 19
+        pillLayer.cornerCurve = .continuous
+        pillLayer.borderWidth = 1
+        pillLayer.borderColor = NSColor.white.withAlphaComponent(0.20).cgColor
+        layer?.addSublayer(pillLayer)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    private var pillFrame: NSRect {
+        NSRect(x: 0, y: bottomInset, width: bounds.width, height: max(0, bounds.height - bottomInset))
+    }
+
+    private func updateGlass() {
+        if glass {
+            if glassView == nil {
+                let effect = NSVisualEffectView(frame: pillFrame)
+                effect.material = .hudWindow
+                effect.blendingMode = .behindWindow
+                effect.state = .active
+                effect.wantsLayer = true
+                effect.layer?.cornerRadius = 19
+                effect.layer?.cornerCurve = .continuous
+                effect.layer?.borderWidth = 1
+                effect.layer?.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
+                effect.layer?.masksToBounds = true
+                addSubview(effect, positioned: .below, relativeTo: subviews.first)
+                glassView = effect
+            }
+            pillLayer.isHidden = true
+        } else {
+            glassView?.removeFromSuperview()
+            glassView = nil
+            pillLayer.isHidden = false
+        }
+        layoutBackdrop()
+    }
+
+    private func layoutBackdrop() {
+        let frame = pillFrame
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        pillLayer.frame = frame
+        CATransaction.commit()
+        if let glassView, glassView.frame != frame { glassView.frame = frame }
+    }
+
+    override func layout() {
+        super.layout()
+        layoutBackdrop()
+    }
+
+    // Route bottom-edge and pill-margin clicks directly to the tile above them (Fitts's Law).
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = convert(point, from: superview)
+        guard bounds.contains(local) else { return nil }
+        for view in subviews.reversed() where view is Tile && !view.isHidden {
+            if view.frame.contains(local) { return view }
+        }
+        for view in subviews.reversed() where view is Tile && !view.isHidden {
+            if local.x >= view.frame.minX && local.x <= view.frame.maxX { return view }
+        }
+        return self
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        guard let onPage else {
+            super.scrollWheel(with: event)
+            return
+        }
+        if event.phase == .ended || event.phase == .cancelled {
+            scrollAccumulator = 0
+            return
+        }
+        let delta =
+            abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY)
+            ? event.scrollingDeltaX : event.scrollingDeltaY
+        guard delta != 0 else { return }
+        if !event.hasPreciseScrollingDeltas {
+            onPage(delta < 0 ? 1 : -1)
+            return
+        }
+        scrollAccumulator += delta
+        if abs(scrollAccumulator) >= 42 {
+            onPage(scrollAccumulator < 0 ? 1 : -1)
+            scrollAccumulator = 0
+        }
     }
 }
 
@@ -47,8 +184,13 @@ private final class Tile: NSButton {
         }
     }
     var invoke: (() -> Void)?
+    var middleClick: (() -> Void)?
     var contextMenu: (() -> NSMenu?)?
+    var dropURL: URL?
     weak var label: HoverLabel?
+    var edgeBottomInset: CGFloat = 0 {
+        didSet { if oldValue != edgeBottomInset { updateTrackingAreas() } }
+    }
     var hint: HoverText? {
         didSet {
             setAccessibilityLabel(hint?.description)
@@ -56,14 +198,39 @@ private final class Tile: NSButton {
         }
     }
     private var item: Window?
+    private var isLauncher = false
     private var icon: NSImage?
     private var compact = false
     private var style = BarStyle()
     private var badge: Int?
-    private var hover = false
-    private var indicator = ActivityIndicator.none
-    private var launching = false { didSet { needsDisplay = true } }
+    private var hover = false { didSet { if oldValue != hover { updatePill(animated: true) } } }
+    private var dragHover = false { didSet { if oldValue != dragHover { updatePill(animated: true) } } }
+    private var indicator = ActivityIndicator.none { didSet { if oldValue != indicator { updatePill(animated: false) } } }
+    private var launching = false {
+        didSet {
+            if oldValue != launching {
+                updatePill(animated: true)
+                updateLaunchPulse()
+            }
+        }
+    }
     private var launchReset: DispatchWorkItem?
+    private var tracking: NSTrackingArea?
+    private static let mint = NSColor(srgbRed: 0.50, green: 0.92, blue: 0.84, alpha: 1)
+    private static let style: NSParagraphStyle = {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byTruncatingMiddle
+        return paragraph
+    }()
+
+    override var isHighlighted: Bool {
+        didSet {
+            if oldValue != isHighlighted {
+                updatePill(animated: false)
+                needsDisplay = true
+            }
+        }
+    }
 
     func updateLauncher(_ state: ActivityIndicator) {
         guard state != indicator else { return }
@@ -73,6 +240,7 @@ private final class Tile: NSButton {
         }
         launchReset?.cancel()
         launching = false
+        needsDisplay = true
     }
 
     func launch(_ app: PinnedApp, started: @escaping (NSRunningApplication) -> Void) {
@@ -86,13 +254,14 @@ private final class Tile: NSButton {
             if let running { started(running) } else { self?.launching = false }
         }
     }
-    private var tracking: NSTrackingArea?
-    private static let mint = NSColor(srgbRed: 0.50, green: 0.92, blue: 0.84, alpha: 1)
-    private static let style: NSParagraphStyle = {
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineBreakMode = .byTruncatingMiddle
-        return paragraph
-    }()
+
+    func configureLauncher(icon: NSImage, style: BarStyle) {
+        isLauncher = true
+        self.icon = icon
+        self.style = style
+        image = icon
+        needsDisplay = true
+    }
 
     init() {
         super.init(frame: .zero)
@@ -102,22 +271,66 @@ private final class Tile: NSButton {
         focusRingType = .none
         target = self
         action = #selector(choose)
+        layer?.cornerRadius = 12
+        layer?.cornerCurve = .continuous
+        layer?.borderWidth = 1
+        layer?.backgroundColor = NSColor.clear.cgColor
+        layer?.borderColor = NSColor.clear.cgColor
+        registerForDraggedTypes([.fileURL])
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    private func updatePill(animated: Bool) {
+        guard let layer else { return }
+        let active = indicator == .active
+        let tint = (active || dragHover) ? Self.mint : NSColor.white
+        let fill: CGFloat =
+            dragHover ? 0.28 : isHighlighted ? 0.26 : launching ? 0.18
+            : hover ? (active ? 0.21 : 0.11) : (active ? 0.14 : 0)
+        let stroke: CGFloat =
+            fill > 0 ? (dragHover ? 0.65 : launching ? 0.48 : active ? 0.26 : 0.08) : 0
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(animated ? 0.10 : 0)
+        CATransaction.setDisableActions(!animated)
+        layer.backgroundColor = fill > 0 ? tint.withAlphaComponent(fill).cgColor : NSColor.clear.cgColor
+        layer.borderColor = stroke > 0 ? tint.withAlphaComponent(stroke).cgColor : NSColor.clear.cgColor
+        CATransaction.commit()
+    }
+
+    private func updateLaunchPulse() {
+        guard let layer else { return }
+        if launching {
+            let pulse = CABasicAnimation(keyPath: "borderColor")
+            pulse.fromValue = NSColor.white.withAlphaComponent(0.55).cgColor
+            pulse.toValue = Self.mint.withAlphaComponent(0.15).cgColor
+            pulse.duration = 0.55
+            pulse.autoreverses = true
+            pulse.repeatCount = .infinity
+            pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            layer.add(pulse, forKey: "launching")
+        } else {
+            layer.removeAnimation(forKey: "launching")
+        }
+    }
+
+    private func flashClick() {
+        guard slot != nil, let layer else { return }
+        let flash = CABasicAnimation(keyPath: "backgroundColor")
+        flash.fromValue = NSColor(white: 1, alpha: 0.22).cgColor
+        flash.toValue = layer.backgroundColor ?? NSColor.clear.cgColor
+        flash.duration = 0.22
+        flash.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        layer.cornerRadius = 12
+        layer.cornerCurve = .continuous
+        layer.add(flash, forKey: "click")
+    }
+
     @objc func choose() {
         label?.dismiss()
         // A fast click can start and finish between two display frames. Let the
         // compositor fade the press independently of the app's response.
-        if slot != nil, let layer {
-            let flash = CABasicAnimation(keyPath: "backgroundColor")
-            flash.fromValue = NSColor(white: 1, alpha: 0.18).cgColor
-            flash.toValue = NSColor(white: 1, alpha: 0).cgColor
-            flash.duration = 0.22
-            flash.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            layer.cornerRadius = 12
-            layer.add(flash, forKey: "click")
-        }
+        flashClick()
         invoke?()
     }
 
@@ -129,6 +342,30 @@ private final class Tile: NSButton {
     override func rightMouseDown(with event: NSEvent) {
         guard let menu = menu(for: event) else { return }
         showMenu(menu)
+    }
+
+    override func otherMouseDown(with event: NSEvent) {
+        if event.buttonNumber == 2, middleClick != nil {
+            label?.dismiss()
+            isHighlighted = true
+            return
+        }
+        super.otherMouseDown(with: event)
+    }
+
+    override func otherMouseUp(with event: NSEvent) {
+        if event.buttonNumber == 2, let middleClick {
+            isHighlighted = false
+            let point = convert(event.locationInWindow, from: nil)
+            let expanded = NSRect(
+                x: 0, y: -7, width: bounds.width, height: bounds.height + 14 + edgeBottomInset)
+            if expanded.contains(point) {
+                flashClick()
+                middleClick()
+            }
+            return
+        }
+        super.otherMouseUp(with: event)
     }
 
     func showMenu(_ menu: NSMenu) {
@@ -160,34 +397,75 @@ private final class Tile: NSButton {
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let tracking { removeTrackingArea(tracking) }
+        // Extend hover tracking to the top and bottom edges of the bar (including the
+        // screen-edge apron) without polling or mouseMoved events.
+        let rect = NSRect(
+            x: 0, y: -7, width: bounds.width, height: bounds.height + 14 + edgeBottomInset)
         let area = NSTrackingArea(
-            rect: .zero, options: [.inVisibleRect, .activeAlways, .mouseEnteredAndExited], owner: self)
+            rect: rect, options: [.activeAlways, .mouseEnteredAndExited], owner: self)
         addTrackingArea(area)
         tracking = area
     }
     override func mouseEntered(with event: NSEvent) {
         if let hint { label?.enter(self, text: hint) }
         hover = true
-        needsDisplay = true
     }
     override func mouseExited(with event: NSEvent) {
         label?.dismiss(self)
         hover = false
-        needsDisplay = true
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard dropURL != nil,
+            sender.draggingPasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
+        else { return [] }
+        dragHover = true
+        return .copy
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        dragHover = false
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        dragHover = false
+        guard let appURL = dropURL,
+            let urls = sender.draggingPasteboard.readObjects(
+                forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+            !urls.isEmpty
+        else { return false }
+        NSWorkspace.shared.open(
+            urls, withApplicationAt: appURL, configuration: NSWorkspace.OpenConfiguration())
+        flashClick()
+        return true
     }
 
     func recycle() {
         removeFromSuperview()
+        layer?.removeAnimation(forKey: "click")
+        layer?.removeAnimation(forKey: "launching")
+        launchReset?.cancel()
+        launchReset = nil
         slot = nil
         invoke = nil
+        middleClick = nil
         contextMenu = nil
+        dropURL = nil
         item = nil
+        isLauncher = false
         hint = nil
         icon = nil
+        image = nil
+        badge = nil
         hover = false
+        dragHover = false
+        launching = false
+        indicator = .none
+        isHighlighted = false
     }
 
     func update(_ window: Window, compact: Bool, badge: Int?, icon: NSImage?, style: BarStyle) {
+        isLauncher = false
         if let item, item.matches(window), item.appName == window.appName,
             item.focused == window.focused, item.minimized == window.minimized,
             self.compact == compact, self.badge == badge, self.style == style, self.icon === icon
@@ -235,23 +513,22 @@ private final class Tile: NSButton {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let active = indicator == .active
-        let tint = active ? Self.mint : NSColor.white
-        let fill: CGFloat =
-            isHighlighted ? 0.26 : launching ? 0.18 : hover ? (active ? 0.21 : 0.11) : (active ? 0.14 : 0)
-        if fill > 0 {
-            let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 12, yRadius: 12)
-            tint.withAlphaComponent(fill).setFill()
-            path.fill()
-            tint.withAlphaComponent(launching ? 0.48 : active ? 0.26 : 0.08).setStroke()
-            path.stroke()
-        }
         guard let item else {
-            super.draw(dirtyRect)
+            if isLauncher, let icon {
+                let x = floor((bounds.width - style.icon) / 2)
+                let iconRect = NSRect(
+                    x: x, y: 5 + (isHighlighted ? 1 : 0), width: style.icon, height: style.icon)
+                icon.draw(
+                    in: iconRect, from: .zero, operation: .sourceOver, fraction: 1,
+                    respectFlipped: true, hints: nil)
+            } else {
+                super.draw(dirtyRect)
+            }
             drawIndicator(at: bounds.midX)
             return
         }
 
+        let active = indicator == .active
         let x: CGFloat = compact ? floor((bounds.width - style.icon) / 2) : 5
         let iconRect = NSRect(x: x, y: 5 + (isHighlighted ? 1 : 0), width: style.icon, height: style.icon)
         icon?.draw(
@@ -316,6 +593,7 @@ private final class DragPreview {
         }.sorted { $0.frame.midX < $1.frame.midX }
         marker.wantsLayer = true
         marker.layer?.cornerRadius = 12
+        marker.layer?.cornerCurve = .continuous
         marker.layer?.backgroundColor = NSColor(white: 1, alpha: 0.09).cgColor
         marker.frame = tile.frame
         surface.addSubview(marker, positioned: .below, relativeTo: tile)
@@ -334,17 +612,21 @@ private final class DragPreview {
         if destination !== crossed?.tile {
             destination = crossed?.tile
             let end = crossed?.frame.midX ?? original.midX
-            for neighbor in neighbors {
-                let center = neighbor.frame.midX
-                let shift =
-                    center > original.midX && center <= end
-                    ? -(original.width + 2)
-                    : center < original.midX && center >= end ? original.width + 2 : 0
-                let frame = neighbor.frame.offsetBy(dx: shift, dy: 0)
-                if neighbor.tile.frame != frame { neighbor.tile.frame = frame }
-            }
             let slotX = crossed.map { right ? $0.frame.maxX - original.width : $0.frame.minX } ?? original.minX
-            marker.setFrameOrigin(NSPoint(x: slotX, y: original.minY))
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.14
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                for neighbor in neighbors {
+                    let center = neighbor.frame.midX
+                    let shift =
+                        center > original.midX && center <= end
+                        ? -(original.width + 2)
+                        : center < original.midX && center >= end ? original.width + 2 : 0
+                    let frame = neighbor.frame.offsetBy(dx: shift, dy: 0)
+                    if neighbor.tile.frame != frame { neighbor.tile.animator().frame = frame }
+                }
+                marker.animator().setFrameOrigin(NSPoint(x: slotX, y: original.minY))
+            }
         }
         let origin = min(max(1, original.minX + x - start.x), surface.bounds.width - original.width - 1)
         tile.setFrameOrigin(NSPoint(x: origin, y: original.minY + (inside ? 3 : 0)))
@@ -355,6 +637,13 @@ private final class DragPreview {
         NSCursor.pop()
         marker.removeFromSuperview()
         tile.layer?.zPosition = 0
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0
+            tile.animator().frame = original
+            for neighbor in neighbors {
+                neighbor.tile.animator().frame = neighbor.frame
+            }
+        }
         tile.frame = original
         for neighbor in neighbors where neighbor.tile.frame != neighbor.frame {
             neighbor.tile.frame = neighbor.frame
@@ -368,16 +657,18 @@ final class Bar {
         backing: .buffered, defer: false)
     private let surface = Surface()
     private let hoverLabel = HoverLabel()
+    private let iconCache: IconCache
     private var tiles: [Tile] = []
-    private var spare: Tile?
-    private var icons: [pid_t: NSImage] = [:]
+    private var spare: [Tile] = []
     private var activity = AppActivity()
     private var launchers: [String: Tile] = [:]
     private var launcherIDs: [String] = []
-    private var launcherImages: [String: NSImage] = [:]
     private var more: Tile?
     private let separator = NSView()
     private var offset = 0
+    private var pageSize = 1
+    private var totalWindows = 0
+    private var hasOverflow = false
     private let previous = Tile()
     private let next = Tile()
     private var tracking = false
@@ -387,9 +678,12 @@ final class Bar {
     var launched: ((NSRunningApplication) -> Void)?
     var choose: ((Window) -> Void)?
     var close: ((Window) -> Void)?
+    var minimize: ((Window) -> Void)?
+    var newWindow: ((pid_t) -> Void)?
     var redraw: (() -> Void)?
 
-    init() {
+    init(iconCache: IconCache = IconCache()) {
+        self.iconCache = iconCache
         panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
         panel.isOpaque = false
@@ -400,13 +694,19 @@ final class Bar {
         panel.animationBehavior = .none
         panel.isReleasedWhenClosed = false
         surface.appearance = NSAppearance(named: .darkAqua)
-        surface.wantsLayer = true
+        surface.onPage = { [weak self] direction in
+            guard let self, self.hasOverflow else { return }
+            let nextOffset = max(0, min(self.totalWindows - self.pageSize, self.offset + direction * self.pageSize))
+            guard nextOffset != self.offset else { return }
+            self.offset = nextOffset
+            self.redraw?()
+        }
         panel.contentView = surface
     }
 
     // Keep an icon while its app runs, even with no visible windows.
     func retainIcons(for running: Set<pid_t>) {
-        icons = icons.filter { running.contains($0.key) }
+        iconCache.retainWindows(for: running)
     }
 
     func resetPage() { offset = 0 }
@@ -446,7 +746,9 @@ final class Bar {
             let destination = drag?.update(point)
             if next.type == .leftMouseUp {
                 target = destination
-                click = drag == nil && tile.frame.contains(point)
+                let expanded = NSRect(
+                    x: tile.frame.minX, y: 0, width: tile.frame.width, height: surface.bounds.height)
+                click = drag == nil && expanded.contains(point)
                 break
             }
         }
@@ -483,11 +785,12 @@ final class Bar {
         }
     }
 
-    private func launcher(_ app: PinnedApp) -> Tile {
+    private func launcher(_ app: PinnedApp, style: BarStyle) -> Tile {
         let tile = Tile()
         tile.label = hoverLabel
         tile.bar = self
         tile.slot = IconSlot(pin: app.id)
+        tile.dropURL = app.url
         tile.hint = HoverText(name: app.name)
         tile.updateLauncher(activity.indicator(for: app.id))
         let open = { [weak self, weak tile] in
@@ -498,15 +801,14 @@ final class Bar {
             let running = NSRunningApplication.runningApplications(withBundleIdentifier: app.id).first
             return TileMenu(name: app.name, running: running, open: open, pin: self?.pinAction(app))
         }
-        let image = launcherImages[app.id] ?? NSWorkspace.shared.icon(forFile: app.url.path)
-        launcherImages[app.id] = image
-        tile.imagePosition = .imageOnly
-        tile.image = image
+        tile.configureLauncher(icon: iconCache.launcherIcon(for: app, size: style.icon), style: style)
         tile.invoke = open
         return tile
     }
 
-    private func displayPins(_ pins: [PinnedApp], layout: BarLayout, style: BarStyle, separate: Bool) {
+    private func displayPins(
+        _ pins: [PinnedApp], layout: BarLayout, style: BarStyle, separate: Bool, bottomInset: CGFloat
+    ) {
         let ids = pins.map(\.id)
         if ids != launcherIDs || launchers.count != layout.visiblePins {
             let visible = pins.prefix(layout.visiblePins)
@@ -516,11 +818,12 @@ final class Bar {
                 launchers[id] = nil
             }
             for app in visible where launchers[app.id] == nil {
-                let tile = launcher(app)
+                let tile = launcher(app, style: style)
                 launchers[app.id] = tile
                 surface.addSubview(tile)
             }
             launcherIDs = ids
+            iconCache.retainLaunchers(for: Set(ids))
             more?.removeFromSuperview()
             more = nil
             if layout.morePins {
@@ -550,11 +853,12 @@ final class Bar {
         }
         for (index, x) in layout.launcherOrigins.enumerated() {
             let tile = index < layout.visiblePins ? launchers[pins[index].id] : more
-            if index < layout.visiblePins, let image = tile?.image, image.size.width != style.icon {
-                image.size = NSSize(width: style.icon, height: style.icon)
-                tile?.needsDisplay = true
+            if index < layout.visiblePins, let tile, tile.image?.size.width != style.icon {
+                tile.configureLauncher(
+                    icon: iconCache.launcherIcon(for: pins[index], size: style.icon), style: style)
             }
-            let box = NSRect(x: x + 1, y: 7, width: style.slot - 2, height: style.tileHeight)
+            tile?.edgeBottomInset = bottomInset
+            let box = NSRect(x: x + 1, y: bottomInset + 7, width: style.slot - 2, height: style.tileHeight)
             if tile?.frame != box { tile?.frame = box }
         }
         if separate && !pins.isEmpty && layout.count > 0 {
@@ -563,7 +867,8 @@ final class Bar {
                 separator.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.23).cgColor
                 surface.addSubview(separator)
             }
-            separator.frame = NSRect(x: 8 + layout.pinWidth - 7, y: 14, width: 1, height: style.height - 28)
+            separator.frame = NSRect(
+                x: 8 + layout.pinWidth - 7, y: bottomInset + 14, width: 1, height: style.height - 28)
         } else {
             separator.removeFromSuperview()
         }
@@ -578,7 +883,7 @@ final class Bar {
     func display(
         _ windows: [Window], screen: NSScreen, compact: Bool, atScreenEdge: Bool = false,
         pins: [PinnedApp] = [], windowsBeforePins: [Int]? = nil, style: BarStyle = BarStyle(),
-        bundleIDs: [pid_t: String] = [:]
+        bundleIDs: [pid_t: String] = [:], glass: Bool = false
     ) {
         if tracking {
             deferredDisplay = true
@@ -590,26 +895,36 @@ final class Bar {
         }
         // AppKit can keep the old Dock inset after auto-hide kicks in.
         let area = atScreenEdge ? screen.frame : screen.visibleFrame
+        let bottomInset = atScreenEdge ? style.edge : 0
         let layout = BarLayout(
             total: windows.count, available: area.width - 24, compact: compact, offset: offset,
             pins: pins.count, windowsBeforePins: windowsBeforePins, style: style)
         offset = layout.start
+        pageSize = max(1, layout.count)
+        totalWindows = windows.count
+        hasOverflow = layout.overflow
+        surface.glass = glass
+        surface.bottomInset = bottomInset
+        // Extend the transparent hit area to the very bottom edge of the screen
+        // while keeping the visual pill floating at style.edge.
         let frame = NSRect(
-            x: floor(area.midX - layout.barWidth / 2), y: area.minY + style.edge,
-            width: layout.barWidth, height: style.height)
+            x: floor(area.midX - layout.barWidth / 2),
+            y: atScreenEdge ? area.minY : area.minY + style.edge,
+            width: layout.barWidth,
+            height: style.height + bottomInset)
         if panel.frame != frame {
             hoverLabel.dismiss()
             panel.setFrame(frame, display: false)
         }
-        displayPins(pins, layout: layout, style: style, separate: windowsBeforePins == nil)
+        displayPins(
+            pins, layout: layout, style: style, separate: windowsBeforePins == nil, bottomInset: bottomInset)
         while tiles.count > layout.count {
             let tile = tiles.removeLast()
             tile.recycle()
-            spare = tile
+            if spare.count < 12 { spare.append(tile) }
         }
         while tiles.count < layout.count {
-            let tile = spare ?? Tile()
-            spare = nil
+            let tile = spare.popLast() ?? Tile()
             tile.label = hoverLabel
             surface.addSubview(tile)
             tiles.append(tile)
@@ -628,8 +943,10 @@ final class Bar {
                     systemSymbolName: back ? "chevron.left" : "chevron.right", accessibilityDescription: label)
                 surface.addSubview(button)
             }
+            button.edgeBottomInset = bottomInset
             button.frame = NSRect(
-                x: back ? layout.backOrigin : layout.barWidth - 36, y: 7, width: 28, height: style.tileHeight)
+                x: back ? layout.backOrigin : layout.barWidth - 36, y: bottomInset + 7, width: 28,
+                height: style.tileHeight)
             button.isEnabled = back ? offset > 0 : layout.range.upperBound < windows.count
             button.invoke = { [weak self] in
                 self?.offset += back ? -layout.count : layout.count
@@ -651,30 +968,25 @@ final class Bar {
             let item = windows[index]
             let tile = tiles[slot]
             let x = layout.windowOrigins[slot]
-            let box = NSRect(x: x + 1, y: 7, width: layout.width - 2, height: style.tileHeight)
+            let box = NSRect(x: x + 1, y: bottomInset + 7, width: layout.width - 2, height: style.tileHeight)
             if tile.frame != box { tile.frame = box }
+            tile.edgeBottomInset = bottomInset
             let badge = counts[keys[index]]! > 1 ? numbers[index] : nil
-            if icons[item.pid]?.size.width != style.icon {
-                let source: NSImage? =
-                    NSRunningApplication(processIdentifier: item.pid)?.icon ?? NSApp.applicationIconImage
-                // Let AppKit cache a representation at each display scale. Drawing
-                // the original system icon on every hover re-enters IconServices.
-                let size = NSSize(width: style.icon, height: style.icon)
-                icons[item.pid] = NSImage(size: size, flipped: false) { bounds in
-                    guard let source else { return false }
-                    source.draw(in: bounds, from: .zero, operation: .sourceOver, fraction: 1)
-                    return true
-                }
-            }
+            let icon = iconCache.windowIcon(for: item.pid, size: style.icon)
             tile.bar = self
             tile.slot = IconSlot(window: item, bundleIDs: bundleIDs)
-            tile.update(item, compact: compact, badge: badge, icon: icons[item.pid], style: style)
+            tile.dropURL = NSRunningApplication(processIdentifier: item.pid)?.bundleURL
+            tile.update(item, compact: compact, badge: badge, icon: icon, style: style)
             tile.invoke = { [weak self] in self?.choose?(item) }
+            tile.middleClick = { [weak self] in self?.close?(item) }
             tile.contextMenu = { [weak self] in
                 let app = NSRunningApplication(processIdentifier: item.pid)
                 let pin = app.flatMap(PinnedApp.from)
                 return TileMenu(
-                    name: item.appName, running: app, close: { [weak self] in self?.close?(item) },
+                    name: item.appName, running: app,
+                    close: { [weak self] in self?.close?(item) },
+                    minimize: item.minimized ? nil : { [weak self] in self?.minimize?(item) },
+                    newWindow: { [weak self] in self?.newWindow?(item.pid) },
                     pin: self?.pinAction(pin))
             }
         }

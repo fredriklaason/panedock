@@ -9,6 +9,11 @@ final class WindowMonitor {
 
     private final class TitleBatch {
         var elements = Set<AXUIElement>()
+        var events = 0
+        var delayed = false
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        var work: DispatchWorkItem?
+        deinit { work?.cancel() }
     }
 
     // Keep creation events for reconciliation, but only display a candidate
@@ -30,6 +35,7 @@ final class WindowMonitor {
         var retries = 0
         var detailRetry: DispatchWorkItem?
         var titles: TitleBatch?
+        var lastTitleRead = -Double.infinity
         var observer: AXObserver?
         init(_ app: Application) { self.app = app }
 
@@ -124,38 +130,55 @@ final class WindowMonitor {
         }
     }
 
-    // Some browsers and terminals update their titles continuously. Coalesce only
-    // this kind of event. A real window change also picks up the latest title.
+    // Normal tab/document switches feel instant (120 ms), while rapid title
+    // bursts (3+ events or repeated updates within 3 s) automatically back off
+    // to 3 s so busy terminals and browsers stay near zero CPU.
     func titleChanged(_ element: AXUIElement, pid: pid_t) {
-        guard let entry = entries[pid], entry.titles?.elements.contains(element) != true,
+        guard let entry = entries[pid],
             let window = entry.windows.first(where: { CFEqual($0.element, element) })
         else { return }
-        if entry.titles == nil {
-            entry.titles = TitleBatch()
-            scheduleTitles(entry)
+        if let batch = entry.titles {
+            batch.elements.insert(window.element)
+            batch.events += 1
+            if !batch.delayed && batch.events >= 3 {
+                batch.delayed = true
+                let remaining = max(0.05, 3.0 - (ProcessInfo.processInfo.systemUptime - batch.startedAt))
+                scheduleTitles(entry, delay: remaining)
+            }
+            return
         }
-        // Use the cached AX element, which already has a short messaging timeout.
-        entry.titles?.elements.insert(window.element)
+        let batch = TitleBatch()
+        batch.elements.insert(window.element)
+        batch.events = 1
+        let cooling = ProcessInfo.processInfo.systemUptime - entry.lastTitleRead < 3.0
+        batch.delayed = cooling
+        entry.titles = batch
+        scheduleTitles(entry, delay: cooling ? 3.0 : 0.12)
     }
 
     // Dropping the batch on a full refresh invalidates the timer and any late result.
-    private func scheduleTitles(_ entry: Entry) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
-            [weak self, weak entry, weak batch = entry.titles] in
-            guard let self, let entry, let batch else { return }
+    private func scheduleTitles(_ entry: Entry, delay: TimeInterval = 3.0) {
+        guard let batch = entry.titles else { return }
+        batch.work?.cancel()
+        let work = DispatchWorkItem { [weak self, weak entry, weak batch] in
+            guard let self, let entry, let batch, entry.titles === batch else { return }
             if entry.reading {
-                self.scheduleTitles(entry)
+                self.scheduleTitles(entry, delay: batch.delayed ? 3.0 : 0.12)
             } else {
                 self.readTitles(batch, for: entry)
             }
         }
+        batch.work = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     private func readTitles(_ batch: TitleBatch, for entry: Entry) {
         let elements = Array(batch.elements)
         batch.elements.removeAll()
+        batch.events = 0
         let finish: ([AXUIElement: String]) -> Void = { [weak self, weak entry, weak batch] values in
             guard let self, let entry, let batch, entry.titles === batch else { return }
+            entry.lastTitleRead = ProcessInfo.processInfo.systemUptime
             for i in entry.windows.indices {
                 let window = entry.windows[i]
                 guard let value = values[window.element] else { continue }
@@ -169,7 +192,8 @@ final class WindowMonitor {
             if batch.elements.isEmpty {
                 entry.titles = nil
             } else {
-                self.scheduleTitles(entry)
+                batch.delayed = true
+                self.scheduleTitles(entry, delay: 3.0)
             }
         }
         if let fetchTitles {
@@ -214,9 +238,23 @@ final class WindowMonitor {
         for app in apps {
             let previous = entries[app.pid]
             let entry = previous ?? Entry(app)
-            let needed = previous == nil || full || changed.contains(app.pid) || app.active != entry.app.active
+            if full && entry.observer == nil { entry.retries = 0 }
+            let wasActive = entry.app.active
+            let needed = previous == nil || full || changed.contains(app.pid) || app.active != wasActive
             entry.app = app
             entries[app.pid] = entry
+            // An observed app that just lost focus needs no AX IPC to clear its highlight.
+            if needed, previous != nil, !full, !changed.contains(app.pid),
+                entry.observer != nil, wasActive, !app.active
+            {
+                var updated = false
+                for i in entry.windows.indices where entry.windows[i].focused {
+                    entry.windows[i].focused = false
+                    updated = true
+                }
+                if updated { publish() }
+                continue
+            }
             if needed { query(entry) }
         }
     }
@@ -265,22 +303,25 @@ final class WindowMonitor {
                 guard entry != nil else { return }
                 let observer = Self.watch(app.pid)
                 DispatchQueue.main.async { [weak self, weak entry] in
-                    guard let entry else { return }
+                    guard let self, let entry, self.entries[app.pid] === entry else { return }
                     entry.subscribing = false
                     entry.observer = observer
                     if let observer {
                         CFRunLoopAddSource(
                             CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
                         // Cover any changes between the initial read and registration.
-                        self?.query(entry)
-                    } else if entry.retries < 3 {
-                        let delay = [0.2, 1.0, 4.0][entry.retries]
-                        entry.retries += 1
-                        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak entry] in
-                            guard let self, let entry, self.entries[app.pid] === entry,
-                                entry.observer == nil, !entry.subscribing
-                            else { return }
-                            self.query(entry)
+                        self.query(entry)
+                    } else {
+                        let delays = [0.2, 0.8, 2.0, 4.0, 8.0]
+                        if entry.retries < delays.count {
+                            let delay = delays[entry.retries]
+                            entry.retries += 1
+                            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak entry] in
+                                guard let self, let entry, self.entries[app.pid] === entry,
+                                    entry.observer == nil, !entry.subscribing
+                                else { return }
+                                self.query(entry)
+                            }
                         }
                     }
                 }
@@ -337,15 +378,26 @@ final class WindowMonitor {
         guard status == .success, let observer = result else { return nil }
         let root = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(root, 0.15)
-        for event in [
+        let core = [
             kAXWindowCreatedNotification, kAXFocusedWindowChangedNotification,
+            kAXUIElementDestroyedNotification,
+        ]
+        let extra = [
+            kAXMainWindowChangedNotification,
             kAXWindowMiniaturizedNotification, kAXWindowDeminiaturizedNotification,
-            kAXUIElementDestroyedNotification, kAXTitleChangedNotification, kAXWindowResizedNotification,
-            kAXWindowMovedNotification,
-        ] {
+            kAXTitleChangedNotification, kAXWindowResizedNotification, kAXWindowMovedNotification,
+        ]
+        var subscribedCore = 0
+        for event in core {
             let code = AXObserverAddNotification(
                 observer, root, event as CFString, UnsafeMutableRawPointer(bitPattern: Int(pid)))
             if code == .cannotComplete { return nil }
+            if code == .success || code == .notificationAlreadyRegistered { subscribedCore += 1 }
+        }
+        guard subscribedCore > 0 else { return nil }
+        for event in extra {
+            _ = AXObserverAddNotification(
+                observer, root, event as CFString, UnsafeMutableRawPointer(bitPattern: Int(pid)))
         }
         return observer
     }

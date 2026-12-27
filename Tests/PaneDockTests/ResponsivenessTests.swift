@@ -349,6 +349,50 @@ final class ResponsivenessTests: XCTestCase {
         await fulfillment(of: [updated], timeout: 1)
     }
 
+    @MainActor func testSingleTitleChangeUpdatesQuicklyWhileBurstsThrottle() async {
+        let element = AXUIElementCreateApplication(fast.pid)
+        let item = Window(
+            pid: fast.pid, element: element, appName: fast.name, title: "Initial", minimized: false,
+            focused: true)
+        let updated = expectation(description: "single title change published quickly")
+        let monitor = WindowMonitor(
+            fetchTitles: { _, finish in finish([element: "New Tab"]) },
+            fetch: { _, finish in finish([item]) })
+        defer { monitor.stop() }
+        monitor.scan([fast], full: true, changed: [])
+        monitor.onChange = { windows, fresh in
+            guard fresh.isEmpty else { return }
+            XCTAssertEqual(windows.first?.title, "New Tab")
+            updated.fulfill()
+        }
+        let start = ContinuousClock.now
+        monitor.titleChanged(element, pid: fast.pid)
+        await fulfillment(of: [updated], timeout: 1)
+        XCTAssertLessThan(start.duration(to: .now), .milliseconds(600))
+    }
+
+    func testAcceptSelectionAllowsSheetsAndAsyncUnminimizeWhileRejectingOtherWindow() {
+        let target = AXUIElementCreateApplication(fast.pid)
+        let other = AXUIElementCreateSystemWide()
+        let sheet = AXUIElementCreateApplication(1)
+        XCTAssertTrue(
+            Windows.acceptSelection(
+                target: target, raised: true, wasMinimized: false, main: target, focused: sheet,
+                live: [target, other]))
+        XCTAssertFalse(
+            Windows.acceptSelection(
+                target: target, raised: true, wasMinimized: false, main: target, focused: other,
+                live: [target, other]))
+        XCTAssertTrue(
+            Windows.acceptSelection(
+                target: target, raised: true, wasMinimized: true, main: nil, focused: nil,
+                live: [target, other]))
+        XCTAssertFalse(
+            Windows.acceptSelection(
+                target: target, raised: false, wasMinimized: true, main: nil, focused: nil,
+                live: [target, other]))
+    }
+
     func testMenusStayAboveTheBarAndClampToTheirOwnDisplay() {
         let size = CGSize(width: 156, height: 69)
         for screenX: CGFloat in [-2560, 0, 2560] {

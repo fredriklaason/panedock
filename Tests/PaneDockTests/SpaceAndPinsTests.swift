@@ -12,19 +12,47 @@ final class SpaceAndPinsTests: XCTestCase {
             primaryTop: 1440, atScreenEdge: true, style: BarStyle(size: size))
     }
 
-    func testOnlyMaximizedWindowsOnTargetDisplayAreAdjusted() {
+    func testOnlyMaximizedAndFullHeightTiledWindowsOnTargetDisplayAreAdjusted() {
         let target = area(36)
         XCTAssertEqual(target.fit(maximized)?.maxY, 1368)
         XCTAssertEqual(target.fit(maximized.insetBy(dx: 8, dy: 8))?.maxY, 1368)
+        XCTAssertEqual(target.fit(CGRect(x: 0, y: 31, width: 1280, height: 1409))?.maxY, 1368)
+        XCTAssertEqual(target.fit(CGRect(x: 1280, y: 31, width: 1280, height: 1409))?.maxY, 1368)
+        XCTAssertNil(target.fit(CGRect(x: 0, y: 31, width: 400, height: 1409)))
         XCTAssertNil(target.fit(maximized.offsetBy(dx: 2560, dy: 0)))
         XCTAssertNil(target.fit(screen))
-        XCTAssertNil(target.fit(CGRect(x: 0, y: 31, width: 1280, height: 1409)))
         XCTAssertNil(target.fit(CGRect(x: 200, y: 220, width: 1720, height: 1220)))
         let above = WorkArea(
             screen: screen.offsetBy(dx: 0, dy: 1440),
             visible: CGRect(x: 0, y: 1440, width: 2560, height: 1409), primaryTop: 1440,
             atScreenEdge: true, style: BarStyle())
         XCTAssertEqual(above.fit(maximized.offsetBy(dx: 0, dy: -1440))?.maxY, -72)
+    }
+
+    func testCharacterCellRoundingAndRestoreAll() {
+        let fitter = WindowFitter()
+        var window = Window(
+            pid: getpid(), element: AXUIElementCreateApplication(getpid()),
+            appName: "Terminal", title: "zsh", minimized: false, focused: true, frame: maximized, canFit: true)
+        var writes: [CGSize] = []
+        func update(_ targets: [WorkArea]) {
+            fitter.update([window], areas: targets, fresh: [getpid()]) { _, size in
+                writes.append(size)
+                // Simulate a terminal rounding downward to a 14pt character cell.
+                window.frame?.size = CGSize(width: size.width, height: floor(size.height / 14) * 14)
+                return true
+            }
+        }
+        update([area(36)])
+        update([area(36)])
+        XCTAssertEqual(writes.count, 1)
+        fitter.restoreAll { _, size in
+            writes.append(size)
+            window.frame?.size = size
+            return true
+        }
+        XCTAssertEqual(writes.count, 2)
+        XCTAssertEqual(writes.last?.height, maximized.height)
     }
 
     func testFollowsIconSizeWithoutRepeatedWritesAndRespectsManualChanges() {
@@ -86,10 +114,13 @@ final class SpaceAndPinsTests: XCTestCase {
             let style = BarStyle(size: size)
             bar.display([], screen: screen, compact: true, atScreenEdge: true, pins: [pin], style: style)
             let panel = try XCTUnwrap(
-                NSApp.windows.first { $0.isVisible && $0 is NSPanel && $0.frame.height == style.height })
+                NSApp.windows.first {
+                    $0.isVisible && $0 is NSPanel && $0.frame.height == style.height + style.edge
+                })
             let button = try XCTUnwrap(panel.contentView?.subviews.compactMap { $0 as? NSButton }.first)
             XCTAssertEqual(button.accessibilityLabel(), "Finder")
             XCTAssertEqual(button.image?.size.width, style.icon)
+            XCTAssertEqual(panel.frame.minY, screen.frame.minY)
             XCTAssertEqual(panel.frame.maxY + style.edge, screen.frame.minY + style.reserved)
         }
     }

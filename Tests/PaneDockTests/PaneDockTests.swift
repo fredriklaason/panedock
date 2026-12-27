@@ -60,9 +60,10 @@ final class PaneDockTests: XCTestCase {
             clicks.removeAll()
             bar.display(items, screen: screen, compact: compact, atScreenEdge: true)
             let panel = try XCTUnwrap(
-                NSApp.windows.first { $0.isVisible && $0 is NSPanel && $0.frame.height == 60 })
+                NSApp.windows.first { $0.isVisible && $0 is NSPanel && $0.frame.height == 66 })
             XCTAssertFalse(panel.canBecomeKey)
-            XCTAssertEqual(panel.frame.minY, screen.frame.minY + 6)
+            XCTAssertEqual(panel.frame.minY, screen.frame.minY)
+            XCTAssertEqual(panel.frame.maxY, screen.frame.minY + 66)
             XCTAssertTrue(panel.styleMask.contains(.nonactivatingPanel))
             let content = try XCTUnwrap(panel.contentView)
             let buttons = content.subviews.compactMap { $0 as? NSButton }
@@ -72,6 +73,8 @@ final class PaneDockTests: XCTestCase {
             bar.display(items, screen: screen, compact: compact, atScreenEdge: true)
             for button in buttons {
                 XCTAssertTrue(content.hitTest(NSPoint(x: button.frame.midX, y: button.frame.midY)) === button)
+                // Fitts's Law: clicking at the very bottom pixel of the screen hits the button above.
+                XCTAssertTrue(content.hitTest(NSPoint(x: button.frame.midX, y: 0)) === button)
                 button.performClick(nil)
             }
             XCTAssertTrue(clicks.elementsEqual(items, by: { $0.matches($1) }))

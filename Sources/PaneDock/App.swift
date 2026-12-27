@@ -1,16 +1,20 @@
 import AppKit
+import ServiceManagement
 
 @main
 final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var status: NSStatusItem!
     private var windows: [Window] = []
     private var bars: [Bar] = []
+    private var fullScreenBars = Set<Int>()
     private var permissionTimer: Timer?
     private var applications: [pid_t: Application] = [:]
+    private var hiddenApps: [pid_t: PinnedApp] = [:]
     private var bundleIDs: [pid_t: String] = [:]
     private var activity = AppActivity()
     private var launchDates: [pid_t: Date] = [:]
     private var arrangement: AppArrangement?
+    private let iconCache = IconCache()
     private var orderByPosition = !UserDefaults.standard.bool(forKey: "manualWindowOrder")
     private var customOrder = CustomOrder(
         saved: UserDefaults.standard.stringArray(forKey: "customAppOrder") ?? [])
@@ -48,6 +52,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let preferences = UserDefaults.standard
     private var compact: Bool { preferences.bool(forKey: "iconsOnly") }
     private var allDisplays: Bool { preferences.bool(forKey: "allDisplays") }
+    private var perDisplayWindows: Bool { preferences.bool(forKey: "perDisplayWindows") }
+    private var glassBar: Bool { preferences.bool(forKey: "glassBar") }
+    private var clickToMinimize: Bool { preferences.bool(forKey: "clickToMinimize") }
+    private var launchesAtLogin: Bool { SMAppService.mainApp.status == .enabled }
 
     static func prepareLaunchEnvironment() {
         // NSWorkspace can pass our environment to pinned apps. An Electron-based
@@ -98,6 +106,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         terminating = true
+        fitting.sync { self.fitter.restoreAll() }
         dock.setHidden(false)
     }
 
@@ -117,16 +126,21 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             switch note.name {
             case NSWorkspace.didTerminateApplicationNotification, NSWorkspace.didHideApplicationNotification:
                 applications[app.processIdentifier] = nil
-                // Hidden apps keep their running marker even though their windows leave the bar.
+                // Hidden apps keep their running marker and stay reachable even when unpinned.
                 if note.name == NSWorkspace.didTerminateApplicationNotification {
                     bundleIDs[app.processIdentifier] = nil
                     launchDates[app.processIdentifier] = nil
+                    hiddenApps[app.processIdentifier] = nil
+                } else if app.activationPolicy == .regular, let entry = PinnedApp.from(app) {
+                    hiddenApps[app.processIdentifier] = entry
+                    arrangement = nil
                 }
                 updateActivity()
                 trimIcons()
                 monitor.remove(app.processIdentifier)
                 return
             case NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didUnhideApplicationNotification:
+                if hiddenApps.removeValue(forKey: app.processIdentifier) != nil { arrangement = nil }
                 followLaunch(app)
                 return
             default: break
@@ -180,7 +194,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func finishResize() {
-        guard !hidden, !terminating else { return }
+        guard !hidden, !terminating else {
+            resizing.removeAll()
+            return
+        }
         if NSEvent.pressedMouseButtons & 1 != 0 {
             deferResize()
             return
@@ -262,7 +279,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
             add("Icons Only", #selector(toggleIcons), checked: compact)
+            add("Frosted Glass", #selector(toggleGlass), checked: glassBar)
+            add("Click Active Window to Minimize", #selector(toggleClickToMinimize), checked: clickToMinimize)
             add("Show on All Displays", #selector(toggleDisplays), checked: allDisplays)
+            if allDisplays {
+                add("Show Each Display’s Windows", #selector(togglePerDisplay), checked: perDisplayWindows)
+            }
+            add("Launch at Login", #selector(toggleLoginItem), checked: launchesAtLogin)
             if windows.isEmpty && !hidden { add("No windows available", nil) }
         } else {
             add("Set Up Accessibility…", #selector(showSetup))
@@ -297,8 +320,16 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func moveIcon(_ source: IconSlot, to target: IconSlot) {
-        guard let current = arrangement?.icons,
-            customOrder.move(source, to: target, in: current, continuing: appOrder == .custom)
+        guard let current = arrangement?.icons else { return }
+        // With spatial ordering on, dragging a window only past its own siblings
+        // would immediately snap back; ignore it rather than switching to Custom.
+        if orderByPosition, source.app == target.app,
+            let from = current.firstIndex(of: source), let to = current.firstIndex(of: target)
+        {
+            let range = min(from, to)...max(from, to)
+            if current[range].allSatisfy({ $0.app == source.app }) { return }
+        }
+        guard customOrder.move(source, to: target, in: current, continuing: appOrder == .custom)
         else { return }
         appOrder = .custom
         preferences.set(customOrder.saved, forKey: "customAppOrder")
@@ -331,13 +362,39 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         preferences.set(!compact, forKey: "iconsOnly")
         drawBars()
     }
+    @objc private func toggleGlass() {
+        preferences.set(!glassBar, forKey: "glassBar")
+        drawBars()
+    }
+    @objc private func toggleClickToMinimize() {
+        preferences.set(!clickToMinimize, forKey: "clickToMinimize")
+    }
     @objc private func toggleDisplays() {
         preferences.set(!allDisplays, forKey: "allDisplays")
         layoutChanged()
     }
+    @objc private func togglePerDisplay() {
+        preferences.set(!perDisplayWindows, forKey: "perDisplayWindows")
+        drawBars()
+    }
+    @objc private func toggleLoginItem() {
+        do {
+            if launchesAtLogin {
+                try SMAppService.mainApp.unregister()
+            } else {
+                try SMAppService.mainApp.register()
+            }
+        } catch {
+            NSSound.beep()
+        }
+    }
     @objc private func toggleBar() {
         hidden.toggle()
-        if hidden { monitor.stop() }
+        if hidden {
+            monitor.stop()
+            resizing.removeAll()
+            fitting.async { self.fitter.restoreAll() }
+        }
         drawBars()
         refresh()
     }
@@ -367,6 +424,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let candidates: [NSRunningApplication]
         if full {
             applications.removeAll()
+            hiddenApps.removeAll()
             bundleIDs.removeAll()
             launchDates.removeAll()
             arrangement = nil
@@ -381,6 +439,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard pid != getpid(), app.activationPolicy == .regular, !app.isTerminated
             else {
                 applications[pid] = nil
+                hiddenApps[pid] = nil
                 bundleIDs[pid] = nil
                 launchDates[pid] = nil
                 continue
@@ -391,6 +450,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 : Application(
                     pid: pid, name: app.localizedName ?? "Window", active: app.isActive,
                     bundleID: app.bundleIdentifier)
+            if app.isHidden {
+                if let entry = PinnedApp.from(app) { hiddenApps[pid] = entry }
+            } else {
+                hiddenApps[pid] = nil
+            }
             if launchDates[pid] == nil { launchDates[pid] = app.launchDate ?? .distantPast }
             if bundleIDs[pid] != app.bundleIdentifier {
                 bundleIDs[pid] = app.bundleIdentifier
@@ -412,28 +476,103 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func trimIcons() {
-        let running = Set(applications.keys)
-        for bar in bars { bar.retainIcons(for: running) }
+        iconCache.retainWindows(for: Set(applications.keys))
+    }
+
+    private func effectivePins() -> ([PinnedApp], Set<String>) {
+        guard !hiddenApps.isEmpty else { return (pins.apps, pins.excluded) }
+        var known = Set(pins.apps.map(\.id))
+        var result = pins.apps
+        var excluded = pins.excluded
+        for app in hiddenApps.values {
+            excluded.remove(app.id)
+            if known.insert(app.id).inserted { result.append(app) }
+        }
+        return (result, excluded)
+    }
+
+    private func makeArrangement(for list: [Window], includePins: Bool = true) -> AppArrangement {
+        let (allPins, excluded) = includePins ? effectivePins() : ([], pins.excluded)
+        return AppArrangement(
+            order: appOrder, windows: list, pins: allPins,
+            excluded: excluded, bundleIDs: bundleIDs, launchDates: launchDates, custom: customOrder,
+            screens: orderByPosition ? NSScreen.screens.map(\.frame) : [])
+    }
+
+    private static func axRect(for screen: NSScreen, primaryTop: CGFloat) -> CGRect {
+        let f = screen.frame
+        return CGRect(x: f.minX, y: primaryTop - f.maxY, width: f.width, height: f.height)
+    }
+
+    private func hasFullScreenWindow(on screen: NSScreen, primaryTop: CGFloat) -> Bool {
+        let display = Self.axRect(for: screen, primaryTop: primaryTop)
+        return windows.contains { window in
+            guard !window.minimized, let frame = window.frame else { return false }
+            let overlap = display.intersection(frame)
+            guard !overlap.isNull, overlap.width * overlap.height > 0 else { return false }
+            if window.fullScreen { return true }
+            return window.focused
+                && abs(frame.minX - display.minX) <= 4
+                && abs(frame.minY - display.minY) <= 4
+                && abs(frame.width - display.width) <= 4
+                && abs(frame.height - display.height) <= 4
+        }
+    }
+
+    private func windowsOwned(by screen: NSScreen, among allScreens: [NSScreen], primaryTop: CGFloat) -> [Window] {
+        let axScreens = allScreens.map { Self.axRect(for: $0, primaryTop: primaryTop) }
+        guard let targetIndex = allScreens.firstIndex(of: screen) else { return windows }
+        return windows.filter { window in
+            guard let frame = window.frame else { return targetIndex == 0 }
+            var best = 0
+            var largest: CGFloat = 0
+            for (index, display) in axScreens.enumerated() {
+                let overlap = display.intersection(frame)
+                guard !overlap.isNull else { continue }
+                let area = overlap.width * overlap.height
+                if area > largest {
+                    largest = area
+                    best = index
+                }
+            }
+            return best == targetIndex
+        }
     }
 
     private func received(_ list: [Window], fresh: Set<pid_t>) {
         guard trusted, !hidden, !terminating else { return }
         let next = Windows.ordered(list, after: windows)
-        // A move can change the click target without changing the title or focus.
-        let layoutChanged = !windows.elementsEqual(next) {
-            $0.matches($1) && (!orderByPosition || $0.frame == $1.frame)
-        }
-        let needsDisplay =
-            bars.isEmpty || layoutChanged
+        let sameElements = windows.elementsEqual(next, by: { $0.matches($1) })
+        let framesChanged = !sameElements || !windows.elementsEqual(next, by: { $0.frame == $1.frame })
+        let detailsChanged =
+            !sameElements
             || !windows.elementsEqual(
                 next,
                 by: { a, b in
                     a.title == b.title && a.focused == b.focused
                         && a.minimized == b.minimized && a.isOpening == b.isOpening
+                        && a.fullScreen == b.fullScreen
                 })
-        if layoutChanged { arrangement = nil }
-        // Keep current positions even when manual ordering is enabled.
         windows = next
+        var orderChanged = !sameElements
+        if !sameElements {
+            arrangement = nil
+        } else if framesChanged && orderByPosition {
+            let updated = makeArrangement(for: windows)
+            if updated.windowIndices != arrangement?.windowIndices {
+                arrangement = updated
+                orderChanged = true
+            }
+        }
+        let primaryTop = NSScreen.screens.first?.frame.maxY ?? 0
+        let fullScreenChanged =
+            framesChanged
+            && displays.enumerated().contains { index, screen in
+                hasFullScreenWindow(on: screen, primaryTop: primaryTop) != fullScreenBars.contains(index)
+            }
+        let needsDisplay =
+            bars.isEmpty || orderChanged || detailsChanged || fullScreenChanged
+            || (framesChanged && perDisplayWindows && allDisplays)
         if needsDisplay { drawBars() }
         if NSEvent.pressedMouseButtons & 1 != 0 && !fresh.isEmpty {
             resizing.formUnion(fresh)
@@ -447,38 +586,71 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func drawBars() {
         guard !terminating else { return }
         let screens = displays
+        let allScreens = NSScreen.screens
+        let primaryTop = allScreens.first?.frame.maxY ?? 0
         if arrangement == nil {
-            arrangement = AppArrangement(
-                order: appOrder, windows: windows, pins: pins.apps, excluded: pins.excluded,
-                bundleIDs: bundleIDs, launchDates: launchDates, custom: customOrder,
-                screens: orderByPosition ? NSScreen.screens.map(\.frame) : [])
+            arrangement = makeArrangement(for: windows)
         }
         guard let arrangement else { return }
         let ordered = arrangement.windowIndices.map { windows[$0] }
         while bars.count > screens.count { bars.removeLast().hide() }
+        fullScreenBars.removeAll()
         for (index, screen) in screens.enumerated() {
             if index == bars.count {
-                let bar = Bar()
+                let bar = Bar(iconCache: iconCache)
                 bar.pinStore = pins
                 bar.updateActivity(activity)
                 bar.close = { [weak self] in self?.close($0) }
+                bar.minimize = { [weak self] in self?.minimize($0) }
+                bar.newWindow = { [weak self] in self?.openNewWindow(for: $0) }
                 bar.launched = { [weak self] in self?.followLaunch($0) }
                 bar.choose = { [weak self] in self?.focus($0) }
                 bar.moveIcon = { [weak self] in self?.moveIcon($0, to: $1) }
                 bar.redraw = { [weak self] in self?.drawBars() }
                 bars.append(bar)
             }
-            if hidden || !trusted {
+            let isFullScreen = hasFullScreenWindow(on: screen, primaryTop: primaryTop)
+            if isFullScreen { fullScreenBars.insert(index) }
+            if hidden || !trusted || isFullScreen {
                 bars[index].hide()
+            } else if allDisplays && perDisplayWindows && screens.count > 1 {
+                let scoped = windowsOwned(by: screen, among: allScreens, primaryTop: primaryTop)
+                let plan = makeArrangement(for: scoped, includePins: index == 0)
+                bars[index].display(
+                    plan.windowIndices.map { scoped[$0] }, screen: screen, compact: compact,
+                    atScreenEdge: hidesDock, pins: plan.pins, windowsBeforePins: plan.windowsBeforePins,
+                    style: style, bundleIDs: bundleIDs, glass: glassBar)
             } else {
                 bars[index].display(
                     ordered, screen: screen, compact: compact, atScreenEdge: hidesDock, pins: arrangement.pins,
-                    windowsBeforePins: arrangement.windowsBeforePins, style: style, bundleIDs: bundleIDs)
+                    windowsBeforePins: arrangement.windowsBeforePins, style: style, bundleIDs: bundleIDs,
+                    glass: glassBar)
             }
         }
         // Avoid restarting the Dock as the last window closes or Spaces change.
         if (!windows.isEmpty || !arrangement.pins.isEmpty) && !screens.isEmpty { hasShownWindows = true }
         dock.setHidden(hidesDock && trusted && !hidden && hasShownWindows)
+    }
+
+    private func minimize(_ window: Window) {
+        focusQueue.async {
+            let accepted = Windows.minimize(window)
+            DispatchQueue.main.async {
+                if !accepted { NSSound.beep() }
+                self.schedule(pid: window.pid)
+            }
+        }
+    }
+
+    private func openNewWindow(for pid: pid_t) {
+        focusQueue.async {
+            let opened = Windows.openNewWindow(for: pid)
+            DispatchQueue.main.async {
+                if !opened { NSSound.beep() }
+                _ = Windows.activate(pid)
+                self.schedule(pid: pid)
+            }
+        }
     }
 
     private func close(_ window: Window) {
@@ -500,9 +672,15 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func focus(_ window: Window) {
+        if clickToMinimize, window.focused, !window.minimized,
+            applications[window.pid]?.active == true
+        {
+            minimize(window)
+            return
+        }
         focusQueue.async {
             let selected = Windows.select(window)
-            DispatchQueue.main.sync {
+            DispatchQueue.main.async {
                 if !selected || !Windows.activate(window.pid) {
                     NSSound.beep()
                 }

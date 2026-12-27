@@ -86,9 +86,51 @@ final class ActionsTests: XCTestCase {
         bar.display([second, first], screen: screen, compact: true)
         let index = menu.indexOfItem(withTitle: "Close Window")
         XCTAssertGreaterThanOrEqual(index, 0)
+        XCTAssertNotNil(menu.item(withTitle: "Minimize"))
+        XCTAssertNotNil(menu.item(withTitle: "New Window"))
         if index >= 0 { menu.performActionForItem(at: index) }
         XCTAssertEqual(closed.count, 1)
         XCTAssertTrue(closed.first?.matches(second) == true)
+    }
+
+    @MainActor func testMiddleClickClosesWindow() throws {
+        _ = NSApplication.shared
+        let item = Window(
+            pid: getpid(), element: AXUIElementCreateApplication(getpid()),
+            appName: "Example", title: "Closable", minimized: false, focused: true)
+        let bar = Bar()
+        defer { bar.hide() }
+        var closed: [Window] = []
+        bar.close = { closed.append($0) }
+        bar.display([item], screen: try XCTUnwrap(NSScreen.screens.first), compact: true)
+        let panel = try visibleBar()
+        let button = try XCTUnwrap(panel.contentView?.subviews.compactMap { $0 as? NSButton }.first)
+        let center = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: nil)
+        func middleEvent(_ type: CGEventType, _ point: NSPoint) throws -> NSEvent {
+            let cg = try XCTUnwrap(
+                CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: .zero, mouseButton: .center))
+            cg.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(panel.windowNumber))
+            let event = try XCTUnwrap(NSEvent(cgEvent: cg))
+            // Build an event with buttonNumber == 2 at the exact window point.
+            if event.buttonNumber == 2, event.locationInWindow == point { return event }
+            let moved = try XCTUnwrap(
+                NSEvent.mouseEvent(
+                    with: type == .otherMouseDown ? .otherMouseDown : .otherMouseUp,
+                    location: point, modifierFlags: [], timestamp: 0,
+                    windowNumber: panel.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+            if let movedCG = moved.cgEvent {
+                movedCG.setIntegerValueField(.mouseEventButtonNumber, value: 2)
+                if let patched = NSEvent(cgEvent: movedCG) { return patched }
+            }
+            return event
+        }
+        let down = try middleEvent(.otherMouseDown, center)
+        let up = try middleEvent(.otherMouseUp, center)
+        XCTAssertEqual(down.buttonNumber, 2)
+        button.otherMouseDown(with: down)
+        button.otherMouseUp(with: up)
+        XCTAssertEqual(closed.count, 1)
+        XCTAssertTrue(closed.first?.matches(item) == true)
     }
 
     @MainActor func testRecycledButtonSelectsOnlyTheReplacementWindow() throws {

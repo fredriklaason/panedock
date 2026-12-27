@@ -6,9 +6,10 @@ struct Window {
     let appName: String
     var title: String
     let minimized: Bool
-    let focused: Bool
+    var focused: Bool
     var frame: CGRect? = nil
     var canFit = false
+    var fullScreen = false
     var isOpening = false
 
     func matches(_ other: Window) -> Bool {
@@ -118,16 +119,18 @@ enum Windows {
                 guard let old = previous.first(where: { CFEqual($0.element, element) }) else { return nil }
                 return Window(
                     pid: app.pid, element: element, appName: app.name, title: old.title,
-                    minimized: old.minimized, focused: selected, frame: old.frame)
+                    minimized: old.minimized, focused: selected, frame: old.frame, fullScreen: old.fullScreen)
             }
             guard status == .success, let fields, fields.count == 6, supportsRole(role)
             else { return nil }
+            let isFullScreen = fields[5] as? Bool == true
             return Window(
                 pid: app.pid, element: element, appName: app.name,
                 title: title(fields[1] as? String ?? "", fallback: app.name),
                 minimized: fields[2] as? Bool ?? false,
                 focused: selected,
-                frame: frame(fields), canFit: role == kAXStandardWindowSubrole && fields[5] as? Bool != true)
+                frame: frame(fields), canFit: role == kAXStandardWindowSubrole && !isFullScreen,
+                fullScreen: isFullScreen)
         }
         return Snapshot(windows: windows, incomplete: incomplete)
     }
@@ -158,16 +161,16 @@ enum Windows {
         return result
     }
 
-    private static func isLive(_ window: Window, in root: AXUIElement) -> Bool {
+    private static func liveWindows(for window: Window, in root: AXUIElement) -> [AXUIElement]? {
         guard let live = attribute(kAXWindowsAttribute, of: root) as? [AXUIElement],
             live.contains(where: { CFEqual($0, window.element) })
-        else { return false }
+        else { return nil }
         // A click can beat discovery. Apply the same role check before acting on
         // a provisional button, including one whose menu was left open.
-        guard window.isOpening else { return true }
+        guard window.isOpening else { return live }
         AXUIElementSetMessagingTimeout(window.element, 0.18)
         let role = attribute(kAXSubroleAttribute, of: window.element) as? String
-        return supportsRole(role)
+        return supportsRole(role) ? live : nil
     }
 
     // Use the window's own close button so the owning app can ask to save.
@@ -175,7 +178,7 @@ enum Windows {
     static func close(_ window: Window) -> Bool {
         let root = AXUIElementCreateApplication(window.pid)
         AXUIElementSetMessagingTimeout(root, 0.35)
-        guard isLive(window, in: root),
+        guard liveWindows(for: window, in: root) != nil,
             let value = attribute(kAXCloseButtonAttribute, of: window.element),
             CFGetTypeID(value) == AXUIElementGetTypeID()
         else { return false }
@@ -184,15 +187,95 @@ enum Windows {
         return AXUIElementPerformAction(button, kAXPressAction as CFString) == .success
     }
 
+    static func minimize(_ window: Window) -> Bool {
+        let root = AXUIElementCreateApplication(window.pid)
+        AXUIElementSetMessagingTimeout(root, 0.35)
+        guard liveWindows(for: window, in: root) != nil else { return false }
+        AXUIElementSetMessagingTimeout(window.element, 0.35)
+        return AXUIElementSetAttributeValue(
+            window.element, kAXMinimizedAttribute as CFString, kCFBooleanTrue) == .success
+    }
+
+    // Trigger the app's own Cmd+N menu item (language-independent) to open a new window.
+    static func openNewWindow(for pid: pid_t) -> Bool {
+        let root = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(root, 0.35)
+        guard let barRef = attribute(kAXMenuBarAttribute, of: root),
+            CFGetTypeID(barRef) == AXUIElementGetTypeID()
+        else { return false }
+        let bar = barRef as! AXUIElement
+        AXUIElementSetMessagingTimeout(bar, 0.25)
+        guard let menus = attribute(kAXChildrenAttribute, of: bar) as? [AXUIElement] else { return false }
+        // File menu is typically index 2 (Apple=0, App=1, File=2); check first 4 top menus.
+        for menuBarItem in menus.dropFirst().prefix(4) {
+            AXUIElementSetMessagingTimeout(menuBarItem, 0.2)
+            guard let submenus = attribute(kAXChildrenAttribute, of: menuBarItem) as? [AXUIElement],
+                let menu = submenus.first,
+                let items = attribute(kAXChildrenAttribute, of: menu) as? [AXUIElement]
+            else { continue }
+            for item in items {
+                AXUIElementSetMessagingTimeout(item, 0.15)
+                var values: CFArray?
+                let keys = [
+                    kAXMenuItemCmdCharAttribute, kAXMenuItemCmdModifiersAttribute, kAXEnabledAttribute,
+                ] as CFArray
+                guard AXUIElementCopyMultipleAttributeValues(item, keys, [], &values) == .success,
+                    let fields = values as? [Any], fields.count == 3,
+                    (fields[0] as? String)?.uppercased() == "N",
+                    (fields[1] as? Int ?? -1) == 0,
+                    fields[2] as? Bool != false
+                else { continue }
+                return AXUIElementPerformAction(item, kAXPressAction as CFString) == .success
+            }
+        }
+        return false
+    }
+
+    private static func selectionState(of root: AXUIElement) -> (main: CFTypeRef?, focused: CFTypeRef?) {
+        var values: CFArray?
+        if AXUIElementCopyMultipleAttributeValues(
+            root, [kAXMainWindowAttribute, kAXFocusedWindowAttribute] as CFArray, [], &values) == .success,
+            let fields = values as? [Any], fields.count == 2
+        {
+            let valid: (Any) -> CFTypeRef? = { value in
+                let ref = value as CFTypeRef
+                return CFGetTypeID(ref) == AXUIElementGetTypeID() ? ref : nil
+            }
+            return (valid(fields[0]), valid(fields[1]))
+        }
+        return (attribute(kAXMainWindowAttribute, of: root), attribute(kAXFocusedWindowAttribute, of: root))
+    }
+
+    static func acceptSelection(
+        target: AXUIElement, raised: Bool, wasMinimized: Bool, main: CFTypeRef?, focused: CFTypeRef?,
+        live: [AXUIElement]
+    ) -> Bool {
+        guard raised else { return false }
+        let isMain = main.map { CFEqual($0, target) } ?? false
+        let isFocused = focused.map { CFEqual($0, target) } ?? false
+        // A sheet or attached dialog on the target window can hold focus while
+        // the target is main; only reject when focus stays on another top-level window.
+        let focusedIsOtherWindow = focused.map { current in
+            !CFEqual(current, target) && live.contains { CFEqual($0, current) }
+        } ?? false
+        if (isMain || isFocused) && (main == nil || isMain) && !focusedIsOtherWindow {
+            return true
+        }
+        // Un-minimizing can update main/focused asynchronously after activation.
+        return wasMinimized && main == nil && focused == nil
+    }
+
     // Select the exact window *before* activating its owner. Activating first can
     // also raise the previous main window. Never activate on a stale selection.
     static func select(_ window: Window) -> Bool {
         let root = AXUIElementCreateApplication(window.pid)
         AXUIElementSetMessagingTimeout(root, 0.35)
         let target = window.element
-        guard isLive(window, in: root) else { return false }
+        guard let live = liveWindows(for: window, in: root) else { return false }
+        AXUIElementSetMessagingTimeout(target, 0.35)
 
-        if attribute(kAXMinimizedAttribute, of: target) as? Bool == true {
+        let wasMinimized = attribute(kAXMinimizedAttribute, of: target) as? Bool == true
+        if wasMinimized {
             guard
                 AXUIElementSetAttributeValue(target, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
                     == .success
@@ -202,14 +285,11 @@ enum Windows {
         let raised = AXUIElementPerformAction(target, kAXRaiseAction as CFString) == .success
         AXUIElementSetAttributeValue(target, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         AXUIElementSetAttributeValue(root, kAXFocusedWindowAttribute as CFString, target)
-        // Some apps expose read-only focus attributes. Check the actual selection.
-        let main = attribute(kAXMainWindowAttribute, of: root)
-        let focused = attribute(kAXFocusedWindowAttribute, of: root)
-        let isMain = main.map { CFEqual($0, target) } ?? false
-        let isFocused = focused.map { CFEqual($0, target) } ?? false
-        // Default activation may front both a main window and a distinct key
-        // window. Skip activation if the app still reports a different one.
-        return raised && (isMain || isFocused) && (main == nil || isMain) && (focused == nil || isFocused)
+        // Some apps expose read-only focus attributes. Check the actual selection in one call.
+        let state = selectionState(of: root)
+        return acceptSelection(
+            target: target, raised: raised, wasMinimized: wasMinimized,
+            main: state.main, focused: state.focused, live: live)
     }
 
     static func activate(_ pid: pid_t) -> Bool {
