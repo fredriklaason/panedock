@@ -134,4 +134,39 @@ final class AppOrderTests: XCTestCase {
         XCTAssertEqual(restored.map(\.frame), positions)
         XCTAssertEqual(restored.map { $0.accessibilityLabel() }, pins.map(\.name))
     }
+
+    func testWindowlessUnpinnedRunningAppKeepsLaunchOrderSlotAndDoesNotDuplicate() {
+        let mail = PinnedApp(id: "com.apple.mail", name: "Mail", url: URL(fileURLWithPath: "/Mail.app"))
+        let running = [
+            AppArrangement.RunningApp(app: mail, pid: 10, launchDate: Date(timeIntervalSince1970: 3.5)),
+            // Already-pinned Finder should not duplicate when also in runningApps.
+            AppArrangement.RunningApp(app: pins[0], pid: 11, launchDate: Date(timeIntervalSince1970: 0)),
+        ]
+        let list = windows([4, 3])  // Editor (t=3), Notes (t=4)
+        let closed = AppArrangement(
+            order: .dock, windows: list, pins: pins, excluded: [], bundleIDs: ids,
+            launchDates: [4: Date(timeIntervalSince1970: 3), 3: Date(timeIntervalSince1970: 4)],
+            runningApps: running)
+        // Pins: Finder, Zoom, Browser, Calendar (0 windows before them), then Editor (win 0),
+        // then Mail (t=3.5, 1 window before it), then Notes (win 1).
+        XCTAssertEqual(closed.pins.map(\.id), ["Finder", "Zoom", "Browser", "Calendar", "com.apple.mail"])
+        XCTAssertEqual(closed.windowsBeforePins, [0, 0, 0, 0, 1])
+        XCTAssertEqual(closed.windowIndices, [0, 1])
+
+        // Once Mail opens a window, it moves from fallback launcher to window tile in the exact same spot.
+        var openIDs = ids
+        openIDs[10] = mail.id
+        let mailWindow = Window(
+            pid: 10, element: AXUIElementCreateApplication(10), appName: "Mail", title: "Inbox",
+            minimized: false, focused: true)
+        let opened = AppArrangement(
+            order: .dock, windows: list + [mailWindow], pins: pins, excluded: [], bundleIDs: openIDs,
+            launchDates: [
+                4: Date(timeIntervalSince1970: 3), 10: Date(timeIntervalSince1970: 3.5),
+                3: Date(timeIntervalSince1970: 4),
+            ],
+            runningApps: running)
+        XCTAssertEqual(opened.pins.map(\.id), ["Finder", "Zoom", "Browser", "Calendar"])
+        XCTAssertEqual(opened.windowIndices, [0, 2, 1])
+    }
 }

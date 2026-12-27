@@ -217,7 +217,7 @@ final class ActionsTests: XCTestCase {
         XCTAssertTrue(bubble.ignoresMouseEvents)
         XCTAssertFalse(bubble.isKeyWindow)
         XCTAssertGreaterThan(bubble.frame.minY, panel.frame.maxY)
-        let lines = bubble.contentView?.subviews.compactMap { ($0 as? NSTextField)?.stringValue }
+        let lines = bubble.contentView?.layer?.sublayers?.compactMap { ($0 as? CATextLayer)?.string as? String }
         XCTAssertEqual(lines, ["Example · Minimized", item.title])
         bar.hide()
         XCTAssertFalse(bubble.isVisible)

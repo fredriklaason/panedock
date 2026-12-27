@@ -24,6 +24,39 @@ final class IconCache {
     private static let bitmapInfo =
         CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
     private var entries: [Key: Entry] = [:]
+    private var symbols: [String: CGImage] = [:]
+
+    func symbol(_ name: String, size: CGFloat = 15, scale: CGFloat = 2) -> CGImage? {
+        let key = "\(name)@\(Int(scale))"
+        if let cached = symbols[key] { return cached }
+        return autoreleasepool {
+            let config = NSImage.SymbolConfiguration(pointSize: size, weight: .semibold)
+            guard let base = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+                .withSymbolConfiguration(config)
+            else { return nil }
+            let pixels = max(1, Int(ceil(size * 1.4 * max(1, scale))))
+            let ptSize = CGFloat(pixels) / max(1, scale)
+            guard let ctx = CGContext(
+                data: nil, width: pixels, height: pixels, bitsPerComponent: 8, bytesPerRow: 0,
+                space: Self.colorSpace, bitmapInfo: Self.bitmapInfo)
+            else { return nil }
+            ctx.scaleBy(x: max(1, scale), y: max(1, scale))
+            let imgSize = base.size
+            let rect = NSRect(
+                x: (ptSize - imgSize.width) / 2, y: (ptSize - imgSize.height) / 2,
+                width: imgSize.width, height: imgSize.height)
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+            base.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1)
+            NSGraphicsContext.restoreGraphicsState()
+            ctx.setBlendMode(.sourceIn)
+            ctx.setFillColor(NSColor.white.withAlphaComponent(0.92).cgColor)
+            ctx.fill(CGRect(x: 0, y: 0, width: ptSize, height: ptSize))
+            guard let cg = ctx.makeImage() else { return nil }
+            symbols[key] = cg
+            return cg
+        }
+    }
 
     static func rasterize(_ source: NSImage?, size: CGFloat, scale: CGFloat) -> Entry? {
         guard let source else { return nil }
@@ -214,7 +247,40 @@ enum ActivityIndicator: String {
     }
 }
 
+private final class PillBadgeLayer: CALayer {
+    private let textLayer = CATextLayer()
+    private static let font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
+    private static let measureAttrs: [NSAttributedString.Key: Any] = [.font: font]
+
+    init(fill: CGColor, stroke: CGColor) {
+        super.init()
+        backgroundColor = fill
+        borderColor = stroke
+        borderWidth = 1
+        cornerRadius = 7.5
+        cornerCurve = .continuous
+        textLayer.font = Self.font
+        textLayer.fontSize = 10
+        textLayer.foregroundColor = NSColor.white.cgColor
+        textLayer.alignmentMode = .center
+        addSublayer(textLayer)
+    }
+
+    override init(layer: Any) { super.init(layer: layer) }
+    required init?(coder: NSCoder) { fatalError() }
+
+    func update(text: String, scale: CGFloat) -> CGFloat {
+        let measured = (text as NSString).size(withAttributes: Self.measureAttrs)
+        let width = max(15, ceil(measured.width) + 8)
+        textLayer.contentsScale = scale
+        if (textLayer.string as? String) != text { textLayer.string = text }
+        textLayer.frame = CGRect(x: 0, y: 1, width: width, height: 13)
+        return width
+    }
+}
+
 private final class Tile: NSButton {
+    override var wantsUpdateLayer: Bool { true }
     weak var bar: Bar?
     var slot: IconSlot? {
         didSet {
@@ -241,6 +307,13 @@ private final class Tile: NSButton {
             if let hint { label?.update(self, text: hint) }
         }
     }
+    private let iconLayer = CALayer()
+    private let indicatorLayer = CALayer()
+    private var badgePill: PillBadgeLayer?
+    private var notificationPill: PillBadgeLayer?
+    private var titleLayer: CATextLayer?
+    private var secondaryLayer: CATextLayer?
+    private var symbolImage: CGImage?
     private var item: Window?
     private var isLauncher = false
     private var launcherName: String?
@@ -263,41 +336,21 @@ private final class Tile: NSButton {
     private var launchReset: DispatchWorkItem?
     private var tracking: NSTrackingArea?
     private static let mint = NSColor(srgbRed: 0.50, green: 0.92, blue: 0.84, alpha: 1)
-    private static let openDotColor = NSColor(white: 0.96, alpha: 0.94)
-    private static let minimizedBarColor = NSColor(white: 0.68, alpha: 1)
-    private static let badgeFillColor = NSColor(white: 0.12, alpha: 1)
-    private static let badgeStrokeColor = NSColor.white.withAlphaComponent(0.32)
-    private static let notificationFillColor = NSColor(srgbRed: 0.98, green: 0.24, blue: 0.22, alpha: 1)
-    private static let notificationStrokeColor = NSColor.black.withAlphaComponent(0.35)
-    private static let style: NSParagraphStyle = {
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineBreakMode = .byTruncatingMiddle
-        return paragraph
-    }()
-    private static let badgeAttrs: [NSAttributedString.Key: Any] = [
-        .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold),
-        .foregroundColor: NSColor.white,
-    ]
-    private static let titleAttrs: [NSAttributedString.Key: Any] = [
-        .font: NSFont.systemFont(ofSize: 12.5, weight: .semibold),
-        .foregroundColor: NSColor.white.withAlphaComponent(0.98),
-        .paragraphStyle: style,
-    ]
-    private static let titleMinimizedAttrs: [NSAttributedString.Key: Any] = [
-        .font: NSFont.systemFont(ofSize: 12.5, weight: .semibold),
-        .foregroundColor: NSColor.white.withAlphaComponent(0.68),
-        .paragraphStyle: style,
-    ]
-    private static let secondaryActiveAttrs: [NSAttributedString.Key: Any] = [
-        .font: NSFont.systemFont(ofSize: 11, weight: .medium),
-        .foregroundColor: mint,
-        .paragraphStyle: style,
-    ]
-    private static let secondaryInactiveAttrs: [NSAttributedString.Key: Any] = [
-        .font: NSFont.systemFont(ofSize: 11, weight: .medium),
-        .foregroundColor: NSColor(white: 0.74, alpha: 1),
-        .paragraphStyle: style,
-    ]
+    private static let openDotColor = NSColor(white: 0.96, alpha: 0.94).cgColor
+    private static let minimizedBarColor = NSColor(white: 0.68, alpha: 1).cgColor
+    private static let badgeFillColor = NSColor(white: 0.12, alpha: 1).cgColor
+    private static let badgeStrokeColor = NSColor.white.withAlphaComponent(0.32).cgColor
+    private static let notificationFillColor = NSColor(srgbRed: 0.98, green: 0.24, blue: 0.22, alpha: 1).cgColor
+    private static let notificationStrokeColor = NSColor.black.withAlphaComponent(0.35).cgColor
+    private static let titleFont = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+    private static let secondaryFont = NSFont.systemFont(ofSize: 11, weight: .medium)
+    private static let titleColor = NSColor.white.withAlphaComponent(0.98).cgColor
+    private static let titleMinimizedColor = NSColor.white.withAlphaComponent(0.68).cgColor
+    private static let secondaryInactiveColor = NSColor(white: 0.74, alpha: 1).cgColor
+
+    override var isEnabled: Bool {
+        didSet { if oldValue != isEnabled { needsDisplay = true } }
+    }
 
     override var isHighlighted: Bool {
         didSet {
@@ -343,12 +396,24 @@ private final class Tile: NSButton {
         launchReset = reset
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: reset)
         app.launch { [weak self] running in
-            if let running { started(running) } else { self?.launching = false }
+            guard let self else { return }
+            if let running {
+                started(running)
+                if running.isFinishedLaunching {
+                    let finish = DispatchWorkItem { [weak self] in self?.launching = false }
+                    self.launchReset?.cancel()
+                    self.launchReset = finish
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: finish)
+                }
+            } else {
+                self.launching = false
+            }
         }
     }
 
     func configureLauncher(name: String, icon: IconCache.Entry?, style: BarStyle) {
         isLauncher = true
+        symbolImage = nil
         launcherName = name
         self.icon = icon
         self.style = style
@@ -357,11 +422,21 @@ private final class Tile: NSButton {
         needsDisplay = true
     }
 
+    func configureSymbol(_ cgImage: CGImage?, label: String) {
+        isLauncher = false
+        symbolImage = cgImage
+        icon = nil
+        image = nil
+        setAccessibilityLabel(label)
+        needsDisplay = true
+    }
+
     init() {
         super.init(frame: .zero)
         title = ""
         isBordered = false
         wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
         focusRingType = .none
         target = self
         action = #selector(choose)
@@ -370,10 +445,23 @@ private final class Tile: NSButton {
         layer?.borderWidth = 1
         layer?.backgroundColor = NSColor.clear.cgColor
         layer?.borderColor = NSColor.clear.cgColor
+        iconLayer.contentsGravity = .resizeAspect
+        layer?.addSublayer(iconLayer)
+        layer?.addSublayer(indicatorLayer)
         registerForDraggedTypes([.fileURL])
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        needsDisplay = true
+    }
+
+    override func layout() {
+        super.layout()
+        needsDisplay = true
+    }
 
     private func updatePill(animated: Bool) {
         guard let layer else { return }
@@ -553,6 +641,7 @@ private final class Tile: NSButton {
         launcherURL = nil
         item = nil
         isLauncher = false
+        symbolImage = nil
         launcherName = nil
         hint = nil
         icon = nil
@@ -564,6 +653,12 @@ private final class Tile: NSButton {
         launching = false
         indicator = .none
         isHighlighted = false
+        iconLayer.contents = nil
+        indicatorLayer.isHidden = true
+        badgePill?.isHidden = true
+        notificationPill?.isHidden = true
+        titleLayer?.isHidden = true
+        secondaryLayer?.isHidden = true
     }
 
     func update(
@@ -571,6 +666,7 @@ private final class Tile: NSButton {
         style: BarStyle
     ) {
         isLauncher = false
+        symbolImage = nil
         launcherName = nil
         if let item, item.matches(window), item.appName == window.appName,
             item.focused == window.focused, item.minimized == window.minimized,
@@ -597,104 +693,149 @@ private final class Tile: NSButton {
         needsDisplay = true
     }
 
-    private func drawNotificationBadge(around iconRect: NSRect, avoidTopRight: Bool) {
-        guard let notification else { return }
-        let text = notification as NSString
-        let size = text.size(withAttributes: Self.badgeAttrs)
-        let width = max(15, ceil(size.width) + 8)
+    private func updateIndicatorLayer(at center: CGFloat) {
+        let y = bounds.maxY - 3
+        switch indicator {
+        case .none:
+            indicatorLayer.isHidden = true
+        case .open, .running:
+            indicatorLayer.isHidden = false
+            indicatorLayer.backgroundColor = Self.openDotColor
+            indicatorLayer.cornerRadius = 2
+            indicatorLayer.frame = CGRect(x: center - 2, y: y - 2, width: 4, height: 4)
+        case .active:
+            indicatorLayer.isHidden = false
+            indicatorLayer.backgroundColor = Self.mint.cgColor
+            indicatorLayer.cornerRadius = 1.5
+            indicatorLayer.frame = CGRect(x: center - 8, y: y - 1.5, width: 16, height: 3)
+        case .minimized:
+            indicatorLayer.isHidden = false
+            indicatorLayer.backgroundColor = Self.minimizedBarColor
+            indicatorLayer.cornerRadius = 1
+            indicatorLayer.frame = CGRect(x: center - 4, y: y - 1, width: 8, height: 2)
+        }
+    }
+
+    private func updateNotificationLayer(around iconRect: CGRect, avoidTopRight: Bool, scale: CGFloat) {
+        guard let notification else {
+            notificationPill?.isHidden = true
+            return
+        }
+        let pill = notificationPill ?? {
+            let p = PillBadgeLayer(fill: Self.notificationFillColor, stroke: Self.notificationStrokeColor)
+            layer?.addSublayer(p)
+            notificationPill = p
+            return p
+        }()
+        pill.isHidden = false
+        let width = pill.update(text: notification, scale: scale)
         let x =
             avoidTopRight
             ? max(1, iconRect.minX - 3)
             : min(bounds.width - width - 1, iconRect.maxX - width + 4)
-        let rect = NSRect(x: x, y: 1, width: width, height: 15)
-        Self.notificationFillColor.setFill()
-        let path = NSBezierPath(roundedRect: rect, xRadius: 7.5, yRadius: 7.5)
-        path.fill()
-        Self.notificationStrokeColor.setStroke()
-        path.stroke()
-        text.draw(
-            at: NSPoint(x: rect.minX + floor((rect.width - size.width) / 2), y: rect.minY + 1),
-            withAttributes: Self.badgeAttrs)
+        pill.frame = CGRect(x: x, y: 1, width: width, height: 15)
     }
 
-    private func drawIcon(_ entry: IconCache.Entry?, in rect: NSRect, alpha: CGFloat) {
-        guard let cg = entry?.cgImage, let ctx = NSGraphicsContext.current?.cgContext else { return }
-        ctx.saveGState()
-        if alpha < 1 { ctx.setAlpha(alpha) }
-        ctx.translateBy(x: rect.minX, y: rect.maxY)
-        ctx.scaleBy(x: 1, y: -1)
-        ctx.draw(cg, in: CGRect(origin: .zero, size: rect.size))
-        ctx.restoreGState()
+    private func ensureTextLayer(_ existing: inout CATextLayer?, font: NSFont, size: CGFloat) -> CATextLayer {
+        if let existing { return existing }
+        let text = CATextLayer()
+        text.font = font
+        text.fontSize = size
+        text.truncationMode = .middle
+        text.alignmentMode = .left
+        layer?.addSublayer(text)
+        existing = text
+        return text
     }
 
-    private func drawIndicator(at center: CGFloat) {
-        let y = bounds.maxY - 3
-        switch indicator {
-        case .none:
-            return
-        case .open, .running:
-            Self.openDotColor.setFill()
-            NSBezierPath(ovalIn: NSRect(x: center - 2, y: y - 2, width: 4, height: 4)).fill()
-        case .active:
-            Self.mint.setFill()
-            NSBezierPath(
-                roundedRect: NSRect(x: center - 8, y: y - 1.5, width: 16, height: 3),
-                xRadius: 1.5, yRadius: 1.5
-            ).fill()
-        case .minimized:
-            Self.minimizedBarColor.setFill()
-            NSBezierPath(
-                roundedRect: NSRect(x: center - 4, y: y - 1, width: 8, height: 2),
-                xRadius: 1, yRadius: 1
-            ).fill()
-        }
-    }
+    // Pure GPU sublayer rendering: zero per-tile CoreAnimation backing bitmaps.
+    override func updateLayer() {
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
 
-    override func draw(_ dirtyRect: NSRect) {
         guard let item else {
+            badgePill?.isHidden = true
+            titleLayer?.isHidden = true
+            secondaryLayer?.isHidden = true
             if isLauncher {
                 let x = floor((bounds.width - style.icon) / 2)
-                let iconRect = NSRect(
+                let iconRect = CGRect(
                     x: x, y: 5 + (isHighlighted ? 1 : 0), width: style.icon, height: style.icon)
-                drawIcon(icon, in: iconRect, alpha: 1)
-                drawNotificationBadge(around: iconRect, avoidTopRight: false)
+                iconLayer.isHidden = false
+                iconLayer.frame = iconRect
+                iconLayer.contents = icon?.cgImage
+                iconLayer.opacity = 1
+                updateNotificationLayer(around: iconRect, avoidTopRight: false, scale: scale)
+            } else if let symbolImage {
+                let dim: CGFloat = 20
+                iconLayer.isHidden = false
+                iconLayer.frame = CGRect(
+                    x: floor((bounds.width - dim) / 2), y: floor((bounds.height - dim) / 2),
+                    width: dim, height: dim)
+                iconLayer.contents = symbolImage
+                iconLayer.opacity = isEnabled ? 1 : 0.32
+                notificationPill?.isHidden = true
             } else {
-                super.draw(dirtyRect)
+                iconLayer.isHidden = true
+                notificationPill?.isHidden = true
             }
-            drawIndicator(at: bounds.midX)
+            updateIndicatorLayer(at: bounds.midX)
             return
         }
 
         let active = indicator == .active
         let x: CGFloat = compact ? floor((bounds.width - style.icon) / 2) : 5
-        let iconRect = NSRect(x: x, y: 5 + (isHighlighted ? 1 : 0), width: style.icon, height: style.icon)
-        drawIcon(icon, in: iconRect, alpha: item.minimized ? 0.50 : 1)
-        drawIndicator(at: iconRect.midX)
+        let iconRect = CGRect(x: x, y: 5 + (isHighlighted ? 1 : 0), width: style.icon, height: style.icon)
+        iconLayer.isHidden = false
+        iconLayer.frame = iconRect
+        iconLayer.contents = icon?.cgImage
+        iconLayer.opacity = item.minimized ? 0.50 : 1
+        updateIndicatorLayer(at: iconRect.midX)
+
         if let badge {
-            let text = String(badge) as NSString
-            let size = text.size(withAttributes: Self.badgeAttrs)
-            let rect = NSRect(x: iconRect.maxX - size.width - 5, y: 2, width: size.width + 8, height: 15)
-            Self.badgeFillColor.setFill()
-            let path = NSBezierPath(roundedRect: rect, xRadius: 7.5, yRadius: 7.5)
-            path.fill()
-            Self.badgeStrokeColor.setStroke()
-            path.stroke()
-            text.draw(at: NSPoint(x: rect.minX + 4, y: 3), withAttributes: Self.badgeAttrs)
+            let pill = badgePill ?? {
+                let p = PillBadgeLayer(fill: Self.badgeFillColor, stroke: Self.badgeStrokeColor)
+                layer?.addSublayer(p)
+                badgePill = p
+                return p
+            }()
+            pill.isHidden = false
+            let width = pill.update(text: String(badge), scale: scale)
+            pill.frame = CGRect(x: iconRect.maxX - width + 3, y: 2, width: width, height: 15)
+        } else {
+            badgePill?.isHidden = true
         }
-        drawNotificationBadge(around: iconRect, avoidTopRight: badge != nil)
-        guard !compact else { return }
+        updateNotificationLayer(around: iconRect, avoidTopRight: badge != nil, scale: scale)
+
+        guard !compact else {
+            titleLayer?.isHidden = true
+            secondaryLayer?.isHidden = true
+            return
+        }
         let secondary = item.minimized ? "Minimized" : item.appName
         let twoLines = item.title != secondary && style.icon >= 30
         let textX = style.icon + 10
-        let textWidth = bounds.width - style.icon - 18
+        let textWidth = max(0, bounds.width - style.icon - 18)
         let yOffset = (style.icon - 36) / 2
-        (item.title as NSString).draw(
-            in: NSRect(x: textX, y: (twoLines ? 6 : 15) + yOffset, width: textWidth, height: 17),
-            withAttributes: item.minimized ? Self.titleMinimizedAttrs : Self.titleAttrs)
+
+        let primary = ensureTextLayer(&titleLayer, font: Self.titleFont, size: 12.5)
+        primary.isHidden = false
+        primary.contentsScale = scale
+        primary.foregroundColor = item.minimized ? Self.titleMinimizedColor : Self.titleColor
+        if (primary.string as? String) != item.title { primary.string = item.title }
+        primary.frame = CGRect(x: textX, y: (twoLines ? 6 : 15) + yOffset, width: textWidth, height: 17)
+
         if twoLines {
-            (secondary as NSString).draw(
-                in: NSRect(x: textX, y: 24 + yOffset, width: textWidth, height: 17),
-                withAttributes: active ? Self.secondaryActiveAttrs : Self.secondaryInactiveAttrs)
+            let sub = ensureTextLayer(&secondaryLayer, font: Self.secondaryFont, size: 11)
+            sub.isHidden = false
+            sub.contentsScale = scale
+            sub.foregroundColor = active ? Self.mint.cgColor : Self.secondaryInactiveColor
+            if (sub.string as? String) != secondary { sub.string = secondary }
+            sub.frame = CGRect(x: textX, y: 24 + yOffset, width: textWidth, height: 17)
+        } else {
+            secondaryLayer?.isHidden = true
         }
     }
 }
@@ -996,7 +1137,7 @@ final class Bar {
                 let tile = Tile()
                 tile.label = hoverLabel
                 tile.hint = HoverText(name: "More pinned apps")
-                tile.image = NSImage(systemSymbolName: "ellipsis", accessibilityDescription: "More pinned apps")
+                tile.configureSymbol(iconCache.symbol("ellipsis", scale: scale), label: "More pinned apps")
                 let menu = NSMenu()
                 for app in pins.dropFirst(layout.visiblePins) {
                     let entry = menu.addItem(
@@ -1108,9 +1249,8 @@ final class Bar {
             if button.superview == nil {
                 let label = back ? "Previous windows" : "Next windows"
                 button.toolTip = label
-                button.setAccessibilityLabel(label)
-                button.image = NSImage(
-                    systemSymbolName: back ? "chevron.left" : "chevron.right", accessibilityDescription: label)
+                button.configureSymbol(
+                    iconCache.symbol(back ? "chevron.left" : "chevron.right", scale: scale), label: label)
                 surface.addSubview(button)
             }
             button.edgeBottomInset = bottomInset

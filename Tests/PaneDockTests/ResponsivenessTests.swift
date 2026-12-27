@@ -393,6 +393,35 @@ final class ResponsivenessTests: XCTestCase {
                 live: [target, other]))
     }
 
+    @MainActor func testWithinAppFocusSwitchPublishesWithoutRequeryingAllWindows() async {
+        let a = AXUIElementCreateApplication(fast.pid)
+        let b = AXUIElementCreateSystemWide()
+        let items = [
+            Window(pid: fast.pid, element: a, appName: fast.name, title: "First", minimized: false, focused: true),
+            Window(pid: fast.pid, element: b, appName: fast.name, title: "Second", minimized: false, focused: false),
+        ]
+        var fetches = 0
+        let switched = expectation(description: "focus updated without AX fetch")
+        let monitor = WindowMonitor { _, finish in
+            fetches += 1
+            finish(items)
+        }
+        defer { monitor.stop() }
+        monitor.scan([fast], full: true, changed: [])
+        XCTAssertEqual(fetches, 1)
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        monitor.onChange = { windows, fresh in
+            guard fresh.isEmpty else { return }
+            XCTAssertEqual(windows.map(\.focused), [false, true])
+            switched.fulfill()
+        }
+        monitor.focusedChanged(b, pid: fast.pid)
+        await fulfillment(of: [switched], timeout: 1)
+        XCTAssertEqual(fetches, 1)
+    }
+
     func testMenusStayAboveTheBarAndClampToTheirOwnDisplay() {
         let size = CGSize(width: 156, height: 69)
         for screenX: CGFloat in [-2560, 0, 2560] {

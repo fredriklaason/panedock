@@ -217,6 +217,26 @@ final class WindowMonitor {
         }
     }
 
+    // Switching between already-known windows of the active app needs zero AX IPC.
+    func focusedChanged(_ element: AXUIElement, pid: pid_t) {
+        guard let entry = entries[pid] else { return }
+        guard entry.app.active, entry.opening.isEmpty, !entry.reading,
+            entry.windows.contains(where: { CFEqual($0.element, element) })
+        else {
+            query(entry)
+            return
+        }
+        var updated = false
+        for i in entry.windows.indices {
+            let isFocused = CFEqual(entry.windows[i].element, element)
+            if entry.windows[i].focused != isFocused {
+                entry.windows[i].focused = isFocused
+                updated = true
+            }
+        }
+        if updated { publish() }
+    }
+
     func destroyed(_ element: AXUIElement, pid: pid_t) {
         guard let entry = entries[pid] else { return }
         if let index = entry.opening.firstIndex(where: { CFEqual($0.window.element, element) }) {

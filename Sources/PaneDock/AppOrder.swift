@@ -29,6 +29,14 @@ struct AppArrangement {
         let name: String
         let pin: PinnedApp?
         var indices: [Int] = []
+        var launchDate: Date? = nil
+        var pid: pid_t = 0
+    }
+
+    struct RunningApp {
+        let app: PinnedApp
+        let pid: pid_t
+        let launchDate: Date
     }
 
     let icons: [IconSlot]
@@ -40,7 +48,7 @@ struct AppArrangement {
     init(
         order: AppOrder, windows: [Window], pins: [PinnedApp], excluded: Set<String>,
         bundleIDs: [pid_t: String], launchDates: [pid_t: Date], custom: CustomOrder = CustomOrder(),
-        screens: [CGRect] = []
+        screens: [CGRect] = [], runningApps: [RunningApp] = []
     ) {
         var groups: [Group] = []
         var positions: [Owner: Int] = [:]
@@ -55,16 +63,32 @@ struct AppArrangement {
                 groups[position].indices.append(index)
             } else {
                 positions[key] = groups.count
-                groups.append(Group(name: window.appName, pin: nil, indices: [index]))
+                groups.append(
+                    Group(
+                        name: window.appName, pin: nil, indices: [index],
+                        launchDate: launchDates[window.pid] ?? .distantPast, pid: window.pid))
             }
+        }
+        // Keep unpinned running apps with 0 visible windows (closed last window,
+        // hidden via Cmd+H, or windows on another Space) in their launch-order slot.
+        for running in runningApps {
+            let key = Owner.bundle(running.app.id)
+            guard positions[key] == nil else { continue }
+            positions[key] = groups.count
+            groups.append(
+                Group(
+                    name: running.app.name, pin: running.app, indices: [],
+                    launchDate: running.launchDate, pid: running.pid))
         }
 
         // Resolve startup ties independently of the order AX responses arrive in.
         func launchedFirst(_ a: Group, _ b: Group) -> Bool {
-            let left = windows[a.indices[0]].pid
-            let right = windows[b.indices[0]].pid
-            let lhs = launchDates[left] ?? .distantPast
-            let rhs = launchDates[right] ?? .distantPast
+            let left = a.indices.first.map { windows[$0].pid } ?? a.pid
+            let right = b.indices.first.map { windows[$0].pid } ?? b.pid
+            let lhs = a.indices.first.map { launchDates[windows[$0].pid] ?? .distantPast }
+                ?? a.launchDate ?? .distantPast
+            let rhs = b.indices.first.map { launchDates[windows[$0].pid] ?? .distantPast }
+                ?? b.launchDate ?? .distantPast
             return lhs == rhs ? left < right : lhs < rhs
         }
         switch order {

@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import ServiceManagement
 
 @main
@@ -9,7 +10,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var fullScreenBars = Set<Int>()
     private var permissionTimer: Timer?
     private var applications: [pid_t: Application] = [:]
-    private var hiddenApps: [pid_t: PinnedApp] = [:]
+    private var runningApps: [pid_t: PinnedApp] = [:]
     private var bundleIDs: [pid_t: String] = [:]
     private var activity = AppActivity()
     private var launchDates: [pid_t: Date] = [:]
@@ -29,6 +30,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let fitter = WindowFitter()
     private let badges = DockBadges()
     private var resizeWork: DispatchWorkItem?
+    private var reliefWork: DispatchWorkItem?
     private var resizing = Set<pid_t>()
     private let pins = PinStore()
     private var style: BarStyle {
@@ -151,24 +153,45 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let app {
             switch note.name {
             case NSWorkspace.didTerminateApplicationNotification, NSWorkspace.didHideApplicationNotification:
-                applications[app.processIdentifier] = nil
-                // Hidden apps keep their running marker and stay reachable even when unpinned.
+                let pid = app.processIdentifier
+                applications[pid] = nil
+                var needsRedraw = false
+                // Running apps without visible windows stay reachable until they terminate.
                 if note.name == NSWorkspace.didTerminateApplicationNotification {
-                    bundleIDs[app.processIdentifier] = nil
-                    launchDates[app.processIdentifier] = nil
-                    hiddenApps[app.processIdentifier] = nil
+                    bundleIDs[pid] = nil
+                    launchDates[pid] = nil
+                    if runningApps.removeValue(forKey: pid) != nil {
+                        arrangement = nil
+                        needsRedraw = true
+                    }
                     badges.scheduleRefresh()
-                } else if app.activationPolicy == .regular, let entry = PinnedApp.from(app) {
-                    hiddenApps[app.processIdentifier] = entry
+                } else if app.activationPolicy == .regular, pid != getpid() {
+                    if runningApps[pid] == nil, let entry = PinnedApp.from(app) {
+                        runningApps[pid] = entry
+                    }
                     arrangement = nil
+                    needsRedraw = true
                 }
                 updateActivity()
                 trimIcons()
-                monitor.remove(app.processIdentifier)
+                monitor.remove(pid)
+                if needsRedraw { drawBars() }
                 return
             case NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didUnhideApplicationNotification:
-                if hiddenApps.removeValue(forKey: app.processIdentifier) != nil { arrangement = nil }
-                if note.name == NSWorkspace.didLaunchApplicationNotification { badges.scheduleRefresh() }
+                let pid = app.processIdentifier
+                if note.name == NSWorkspace.didLaunchApplicationNotification {
+                    if app.activationPolicy == .regular, pid != getpid() {
+                        if runningApps[pid] == nil, let entry = PinnedApp.from(app) {
+                            runningApps[pid] = entry
+                            if launchDates[pid] == nil { launchDates[pid] = app.launchDate ?? Date() }
+                            if let id = app.bundleIdentifier { bundleIDs[pid] = id }
+                            arrangement = nil
+                            updateActivity()
+                            drawBars()
+                        }
+                    }
+                    badges.scheduleRefresh()
+                }
                 followLaunch(app)
                 return
             case NSWorkspace.didActivateApplicationNotification:
@@ -211,6 +234,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if notification == kAXTitleChangedNotification {
             monitor.titleChanged(element, pid: pid)
+            return
+        }
+        if notification == kAXFocusedWindowChangedNotification {
+            monitor.focusedChanged(element, pid: pid)
             return
         }
         monitor.refresh(pid, created: notification == kAXWindowCreatedNotification ? element : nil)
@@ -323,6 +350,21 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         menu.addItem(.separator())
         add("Quit PaneDock", #selector(quit), key: "q")
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        scheduleMemoryRelief(after: 2.5)
+    }
+
+    private func scheduleMemoryRelief(after delay: TimeInterval) {
+        reliefWork?.cancel()
+        let work = DispatchWorkItem {
+            DispatchQueue.global(qos: .utility).async {
+                malloc_zone_pressure_relief(nil, 0)
+            }
+        }
+        reliefWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     @objc private func quit() { NSApp.terminate(nil) }
@@ -461,7 +503,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let candidates: [NSRunningApplication]
         if full {
             applications.removeAll()
-            hiddenApps.removeAll()
+            runningApps.removeAll()
             bundleIDs.removeAll()
             launchDates.removeAll()
             arrangement = nil
@@ -476,7 +518,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard pid != getpid(), app.activationPolicy == .regular, !app.isTerminated
             else {
                 applications[pid] = nil
-                hiddenApps[pid] = nil
+                if runningApps.removeValue(forKey: pid) != nil { arrangement = nil }
                 bundleIDs[pid] = nil
                 launchDates[pid] = nil
                 continue
@@ -487,10 +529,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 : Application(
                     pid: pid, name: app.localizedName ?? "Window", active: app.isActive,
                     bundleID: app.bundleIdentifier)
-            if app.isHidden {
-                if let entry = PinnedApp.from(app) { hiddenApps[pid] = entry }
-            } else {
-                hiddenApps[pid] = nil
+            if runningApps[pid] == nil, let entry = PinnedApp.from(app) {
+                runningApps[pid] = entry
+                arrangement = nil
             }
             if launchDates[pid] == nil { launchDates[pid] = app.launchDate ?? .distantPast }
             if bundleIDs[pid] != app.bundleIdentifier {
@@ -503,6 +544,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             trimIcons()
             badges.seed(pins: pins.apps, running: candidates)
             badges.scheduleRefresh(after: 0.4)
+            scheduleMemoryRelief(after: 4.0)
         }
         monitor.scan(Array(applications.values), full: full, changed: changed)
     }
@@ -519,28 +561,22 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func trimIcons() {
         var keepBundles = Set(bundleIDs.values)
         for pin in pins.apps where !pins.excluded.contains(pin.id) { keepBundles.insert(pin.id) }
-        for hidden in hiddenApps.values { keepBundles.insert(hidden.id) }
+        for running in runningApps.values { keepBundles.insert(running.id) }
         iconCache.retain(pids: Set(applications.keys), bundleIDs: keepBundles)
     }
 
-    private func effectivePins() -> ([PinnedApp], Set<String>) {
-        guard !hiddenApps.isEmpty else { return (pins.apps, pins.excluded) }
-        var known = Set(pins.apps.map(\.id))
-        var result = pins.apps
-        var excluded = pins.excluded
-        for app in hiddenApps.values {
-            excluded.remove(app.id)
-            if known.insert(app.id).inserted { result.append(app) }
+    private func runningAppEntries() -> [AppArrangement.RunningApp] {
+        runningApps.map { pid, app in
+            AppArrangement.RunningApp(app: app, pid: pid, launchDate: launchDates[pid] ?? .distantPast)
         }
-        return (result, excluded)
     }
 
     private func makeArrangement(for list: [Window], includePins: Bool = true) -> AppArrangement {
-        let (allPins, excluded) = includePins ? effectivePins() : ([], pins.excluded)
-        return AppArrangement(
-            order: appOrder, windows: list, pins: allPins,
-            excluded: excluded, bundleIDs: bundleIDs, launchDates: launchDates, custom: customOrder,
-            screens: orderByPosition ? NSScreen.screens.map(\.frame) : [])
+        AppArrangement(
+            order: appOrder, windows: list, pins: includePins ? pins.apps : [],
+            excluded: pins.excluded, bundleIDs: bundleIDs, launchDates: launchDates, custom: customOrder,
+            screens: orderByPosition ? NSScreen.screens.map(\.frame) : [],
+            runningApps: includePins ? runningAppEntries() : [])
     }
 
     private static func axRect(for screen: NSScreen, primaryTop: CGFloat) -> CGRect {
@@ -731,6 +767,18 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.main.async {
                 if !selected || !Windows.activate(window.pid) {
                     NSSound.beep()
+                } else {
+                    // Move the active mint indicator immediately after confirmed
+                    // activation without waiting for sibling AX reads to finish.
+                    var updated = false
+                    for i in self.windows.indices {
+                        let nextFocused = self.windows[i].matches(window)
+                        if self.windows[i].focused != nextFocused {
+                            self.windows[i].focused = nextFocused
+                            updated = true
+                        }
+                    }
+                    if updated { self.drawBars() }
                 }
                 self.schedule(pid: window.pid)
             }

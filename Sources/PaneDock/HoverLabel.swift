@@ -19,15 +19,33 @@ struct HoverText: Equatable {
     var description: String { [name, title].compactMap { $0 }.joined(separator: " — ") }
 }
 
-// One non-interactive label per bar. There is no polling or global mouse monitor.
+// One non-interactive label per bar. Uses lightweight CATextLayers instead of
+// NSTextField to avoid pulling in AppKit's text-field machinery.
 final class HoverLabel {
     private weak var anchor: NSView?
     private var pending: DispatchWorkItem?
     private var panel: NSPanel?
-    private var nameField: NSTextField?
-    private var titleField: NSTextField?
+    private var nameLayer: CATextLayer?
+    private var titleLayer: CATextLayer?
     private var lastShown = -Double.infinity
     private var text: HoverText?
+
+    private static let primaryFont = NSFont.systemFont(ofSize: 13, weight: .semibold)
+    private static let secondaryFont = NSFont.systemFont(ofSize: 11, weight: .medium)
+    private static let primaryColor = NSColor.white.cgColor
+    private static let secondaryColor = NSColor(white: 0.78, alpha: 1).cgColor
+    private static let paragraph: NSParagraphStyle = {
+        let style = NSMutableParagraphStyle()
+        style.alignment = .center
+        style.lineBreakMode = .byWordWrapping
+        return style
+    }()
+    private static let primaryAttrs: [NSAttributedString.Key: Any] = [
+        .font: primaryFont, .paragraphStyle: paragraph,
+    ]
+    private static let secondaryAttrs: [NSAttributedString.Key: Any] = [
+        .font: secondaryFont, .paragraphStyle: paragraph,
+    ]
 
     func enter(_ view: NSView, text: HoverText) {
         pending?.cancel()
@@ -60,22 +78,31 @@ final class HoverLabel {
         }
     }
 
-    private func configure(
-        _ field: NSTextField, value: String, secondary: Bool, limit: CGFloat, maxHeight: CGFloat
-    ) {
-        field.stringValue = value
-        field.font = .systemFont(ofSize: secondary ? 11 : 13, weight: secondary ? .medium : .semibold)
-        field.textColor = secondary ? NSColor(white: 0.78, alpha: 1) : .white
-        field.preferredMaxLayoutWidth = limit
-        let size = field.cell!.cellSize(forBounds: NSRect(x: 0, y: 0, width: limit, height: maxHeight))
-        field.frame.size = NSSize(width: ceil(min(limit, size.width)), height: ceil(size.height))
+    private func makeTextLayer() -> CATextLayer {
+        let layer = CATextLayer()
+        layer.isWrapped = true
+        layer.alignmentMode = .center
+        return layer
     }
 
-    private func makeField() -> NSTextField {
-        let field = NSTextField(wrappingLabelWithString: "")
-        field.alignment = .center
-        field.lineBreakMode = .byWordWrapping
-        return field
+    private func measure(
+        _ value: String, secondary: Bool, limit: CGFloat, maxHeight: CGFloat
+    ) -> NSSize {
+        let attrs = secondary ? Self.secondaryAttrs : Self.primaryAttrs
+        let bounds = (value as NSString).boundingRect(
+            with: NSSize(width: limit, height: maxHeight),
+            options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: attrs)
+        return NSSize(width: ceil(min(limit, bounds.width)) + 2, height: ceil(bounds.height))
+    }
+
+    private func configure(
+        _ layer: CATextLayer, value: String, secondary: Bool, scale: CGFloat
+    ) {
+        layer.contentsScale = scale
+        layer.font = secondary ? Self.secondaryFont : Self.primaryFont
+        layer.fontSize = secondary ? 11 : 13
+        layer.foregroundColor = secondary ? Self.secondaryColor : Self.primaryColor
+        if (layer.string as? String) != value { layer.string = value }
     }
 
     private func show() {
@@ -85,36 +112,44 @@ final class HoverLabel {
         }
         let bubble = panel ?? makePanel()
         panel = bubble
-        let box = bubble.contentView!
-        let name = nameField ?? makeField()
-        nameField = name
-        if name.superview == nil { box.addSubview(name) }
+        let rootLayer = bubble.contentView!.layer!
+        let scale = max(1, screen.backingScaleFactor)
 
         let limit = min(480, screen.frame.width - 44)
         let maxHeight = screen.frame.height / 2
-        configure(name, value: text.name, secondary: text.title != nil, limit: limit, maxHeight: maxHeight)
+        let hasSubtitle = text.title != nil
 
-        let title: NSTextField?
+        let name = nameLayer ?? makeTextLayer()
+        nameLayer = name
+        if name.superlayer == nil { rootLayer.addSublayer(name) }
+        let nameSize = measure(text.name, secondary: hasSubtitle, limit: limit, maxHeight: maxHeight)
+
+        var titleSize: NSSize?
         if let subtitle = text.title {
-            let field = titleField ?? makeField()
-            titleField = field
-            if field.superview == nil { box.addSubview(field) }
-            configure(field, value: subtitle, secondary: false, limit: limit, maxHeight: maxHeight)
-            title = field
+            let field = titleLayer ?? makeTextLayer()
+            titleLayer = field
+            if field.superlayer == nil { rootLayer.addSublayer(field) }
+            titleSize = measure(subtitle, secondary: false, limit: limit, maxHeight: maxHeight)
         } else {
-            titleField?.removeFromSuperview()
-            title = nil
+            titleLayer?.removeFromSuperlayer()
         }
 
-        let width = max(name.frame.width, title?.frame.width ?? 0) + 24
-        let lower = title.map { $0.frame.height + 3 } ?? 0
-        let height = name.frame.height + lower + 16
+        let width = max(nameSize.width, titleSize?.width ?? 0) + 24
+        let lower = titleSize.map { $0.height + 3 } ?? 0
+        let height = nameSize.height + lower + 16
         let center = bar.convertToScreen(anchor.convert(anchor.bounds, to: nil)).midX
         let x = min(max(floor(center - width / 2), screen.frame.minX + 8), screen.frame.maxX - width - 8)
         let wasVisible = bubble.isVisible
         bubble.setFrame(NSRect(x: x, y: bar.frame.maxY + 7, width: width, height: height), display: false)
-        name.frame = NSRect(x: 12, y: 8 + lower, width: width - 24, height: name.frame.height)
-        if let title { title.frame = NSRect(x: 12, y: 8, width: width - 24, height: title.frame.height) }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        configure(name, value: text.name, secondary: hasSubtitle, scale: scale)
+        name.frame = CGRect(x: 12, y: 8 + lower, width: width - 24, height: nameSize.height)
+        if let subtitle = text.title, let titleSize, let field = titleLayer {
+            configure(field, value: subtitle, secondary: false, scale: scale)
+            field.frame = CGRect(x: 12, y: 8, width: width - 24, height: titleSize.height)
+        }
+        CATransaction.commit()
         if !wasVisible {
             bubble.alphaValue = 0
             bubble.orderFrontRegardless()
