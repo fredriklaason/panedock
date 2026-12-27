@@ -222,4 +222,37 @@ final class ActionsTests: XCTestCase {
         bar.hide()
         XCTAssertFalse(bubble.isVisible)
     }
+
+    @MainActor func testIconCacheDeduplicatesBundleAndRasterizesRightSideUp() throws {
+        _ = NSApplication.shared
+        let cache = IconCache()
+        let finder = PinnedApp(
+            id: "com.apple.finder", name: "Finder",
+            url: URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app"))
+        let launcherEntry = try XCTUnwrap(cache.launcherIcon(for: finder, size: 36, scale: 2))
+        let running = try XCTUnwrap(
+            NSRunningApplication.runningApplications(withBundleIdentifier: finder.id).first)
+        let windowEntry = try XCTUnwrap(
+            cache.windowIcon(for: running.processIdentifier, bundleID: finder.id, size: 36, scale: 2))
+        XCTAssertTrue(launcherEntry.cgImage === windowEntry.cgImage)
+        XCTAssertEqual(launcherEntry.cgImage.width, 72)
+        XCTAssertEqual(launcherEntry.cgImage.height, 72)
+
+        // Verify rasterized CGImage keeps top half distinct from bottom half (not inverted).
+        let synthetic = NSImage(size: NSSize(width: 20, height: 20), flipped: false) { bounds in
+            NSColor.red.setFill()
+            NSRect(x: 0, y: 10, width: 20, height: 10).fill()
+            NSColor.blue.setFill()
+            NSRect(x: 0, y: 0, width: 20, height: 10).fill()
+            return true
+        }
+        let raster = try XCTUnwrap(IconCache.rasterize(synthetic, size: 20, scale: 1))
+        let data = try XCTUnwrap(raster.cgImage.dataProvider?.data) as Data
+        let bytesPerRow = raster.cgImage.bytesPerRow
+        // In BGRA8888 top-down CGImage buffer: row 2 (top) should be red (R > B), row 17 (bottom) blue (B > R).
+        let topOffset = 2 * bytesPerRow + 10 * 4
+        let botOffset = 17 * bytesPerRow + 10 * 4
+        XCTAssertGreaterThan(data[topOffset + 2], data[topOffset])
+        XCTAssertGreaterThan(data[botOffset], data[botOffset + 2])
+    }
 }

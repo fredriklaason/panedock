@@ -5,43 +5,81 @@ private final class StripPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
-// Share scale-cached app and launcher icons across all displays so hover and
-// repaint never re-enter IconServices.
+// Rasterize app and launcher icons once into native BGRA8888 CGImages so
+// IconServices representations are released immediately and shared across displays.
 final class IconCache {
-    private var windows: [pid_t: NSImage] = [:]
-    private var launchers: [String: NSImage] = [:]
+    struct Entry {
+        let cgImage: CGImage
+        let image: NSImage
+        let size: CGFloat
+        let scale: CGFloat
+    }
 
-    private static func rasterized(_ source: NSImage?, size: CGFloat) -> NSImage {
-        let dim = NSSize(width: size, height: size)
-        return NSImage(size: dim, flipped: false) { bounds in
-            guard let source else { return false }
-            source.draw(in: bounds, from: .zero, operation: .sourceOver, fraction: 1)
-            return true
+    private enum Key: Hashable {
+        case bundle(String)
+        case pid(pid_t)
+    }
+
+    private static let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    private static let bitmapInfo =
+        CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+    private var entries: [Key: Entry] = [:]
+
+    static func rasterize(_ source: NSImage?, size: CGFloat, scale: CGFloat) -> Entry? {
+        guard let source else { return nil }
+        let backingScale = max(1, scale)
+        let pixels = max(1, Int(ceil(size * backingScale)))
+        guard let ctx = CGContext(
+            data: nil, width: pixels, height: pixels, bitsPerComponent: 8, bytesPerRow: 0,
+            space: colorSpace, bitmapInfo: bitmapInfo)
+        else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.scaleBy(x: backingScale, y: backingScale)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+        source.draw(
+            in: NSRect(x: 0, y: 0, width: size, height: size),
+            from: .zero, operation: .sourceOver, fraction: 1)
+        NSGraphicsContext.restoreGraphicsState()
+        guard let cg = ctx.makeImage() else { return nil }
+        return Entry(
+            cgImage: cg, image: NSImage(cgImage: cg, size: NSSize(width: size, height: size)),
+            size: size, scale: backingScale)
+    }
+
+    func windowIcon(for pid: pid_t, bundleID: String?, size: CGFloat, scale: CGFloat) -> Entry? {
+        let key: Key = bundleID.map(Key.bundle) ?? .pid(pid)
+        if let existing = entries[key], existing.size == size, existing.scale >= scale {
+            return existing
+        }
+        return autoreleasepool {
+            let source = NSRunningApplication(processIdentifier: pid)?.icon ?? NSApp.applicationIconImage
+            guard let entry = Self.rasterize(source, size: size, scale: scale) else { return nil }
+            entries[key] = entry
+            return entry
         }
     }
 
-    func windowIcon(for pid: pid_t, size: CGFloat) -> NSImage {
-        if let existing = windows[pid], existing.size.width == size { return existing }
-        let source = NSRunningApplication(processIdentifier: pid)?.icon ?? NSApp.applicationIconImage
-        let image = Self.rasterized(source, size: size)
-        windows[pid] = image
-        return image
+    func launcherIcon(for app: PinnedApp, size: CGFloat, scale: CGFloat) -> Entry? {
+        let key = Key.bundle(app.id)
+        if let existing = entries[key], existing.size == size, existing.scale >= scale {
+            return existing
+        }
+        return autoreleasepool {
+            let source = NSWorkspace.shared.icon(forFile: app.url.path)
+            guard let entry = Self.rasterize(source, size: size, scale: scale) else { return nil }
+            entries[key] = entry
+            return entry
+        }
     }
 
-    func launcherIcon(for app: PinnedApp, size: CGFloat) -> NSImage {
-        if let existing = launchers[app.id], existing.size.width == size { return existing }
-        let source = NSWorkspace.shared.icon(forFile: app.url.path)
-        let image = Self.rasterized(source, size: size)
-        launchers[app.id] = image
-        return image
-    }
-
-    func retainWindows(for running: Set<pid_t>) {
-        windows = windows.filter { running.contains($0.key) }
-    }
-
-    func retainLaunchers(for ids: Set<String>) {
-        launchers = launchers.filter { ids.contains($0.key) }
+    func retain(pids: Set<pid_t>, bundleIDs: Set<String>) {
+        entries = entries.filter { key, _ in
+            switch key {
+            case .pid(let pid): return pids.contains(pid)
+            case .bundle(let id): return bundleIDs.contains(id)
+            }
+        }
     }
 }
 
@@ -184,7 +222,6 @@ private final class Tile: NSButton {
         }
     }
     var invoke: (() -> Void)?
-    var middleClick: (() -> Void)?
     var contextMenu: (() -> NSMenu?)?
     var launcherURL: URL?
     // Resolve a running app only when handling a file drag. Looking up its
@@ -206,7 +243,7 @@ private final class Tile: NSButton {
     }
     private var item: Window?
     private var isLauncher = false
-    private var icon: NSImage?
+    private var icon: IconCache.Entry?
     private var compact = false
     private var style = BarStyle()
     private var badge: Int?
@@ -224,11 +261,39 @@ private final class Tile: NSButton {
     private var launchReset: DispatchWorkItem?
     private var tracking: NSTrackingArea?
     private static let mint = NSColor(srgbRed: 0.50, green: 0.92, blue: 0.84, alpha: 1)
+    private static let openDotColor = NSColor(white: 0.96, alpha: 0.94)
+    private static let minimizedBarColor = NSColor(white: 0.68, alpha: 1)
+    private static let badgeFillColor = NSColor(white: 0.12, alpha: 1)
+    private static let badgeStrokeColor = NSColor.white.withAlphaComponent(0.32)
     private static let style: NSParagraphStyle = {
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineBreakMode = .byTruncatingMiddle
         return paragraph
     }()
+    private static let badgeAttrs: [NSAttributedString.Key: Any] = [
+        .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold),
+        .foregroundColor: NSColor.white,
+    ]
+    private static let titleAttrs: [NSAttributedString.Key: Any] = [
+        .font: NSFont.systemFont(ofSize: 12.5, weight: .semibold),
+        .foregroundColor: NSColor.white.withAlphaComponent(0.98),
+        .paragraphStyle: style,
+    ]
+    private static let titleMinimizedAttrs: [NSAttributedString.Key: Any] = [
+        .font: NSFont.systemFont(ofSize: 12.5, weight: .semibold),
+        .foregroundColor: NSColor.white.withAlphaComponent(0.68),
+        .paragraphStyle: style,
+    ]
+    private static let secondaryActiveAttrs: [NSAttributedString.Key: Any] = [
+        .font: NSFont.systemFont(ofSize: 11, weight: .medium),
+        .foregroundColor: mint,
+        .paragraphStyle: style,
+    ]
+    private static let secondaryInactiveAttrs: [NSAttributedString.Key: Any] = [
+        .font: NSFont.systemFont(ofSize: 11, weight: .medium),
+        .foregroundColor: NSColor(white: 0.74, alpha: 1),
+        .paragraphStyle: style,
+    ]
 
     override var isHighlighted: Bool {
         didSet {
@@ -262,11 +327,11 @@ private final class Tile: NSButton {
         }
     }
 
-    func configureLauncher(icon: NSImage, style: BarStyle) {
+    func configureLauncher(icon: IconCache.Entry?, style: BarStyle) {
         isLauncher = true
         self.icon = icon
         self.style = style
-        image = icon
+        image = icon?.image
         needsDisplay = true
     }
 
@@ -338,11 +403,16 @@ private final class Tile: NSButton {
         // A fast click can start and finish between two display frames. Let the
         // compositor fade the press independently of the app's response.
         flashClick()
-        invoke?()
+        if let item {
+            bar?.choose?(item)
+        } else {
+            invoke?()
+        }
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
         label?.dismiss()
+        if let item { return bar?.windowMenu(for: item) }
         return contextMenu?()
     }
 
@@ -352,7 +422,7 @@ private final class Tile: NSButton {
     }
 
     override func otherMouseDown(with event: NSEvent) {
-        if event.buttonNumber == 2, middleClick != nil {
+        if event.buttonNumber == 2, item != nil {
             label?.dismiss()
             isHighlighted = true
             return
@@ -361,14 +431,14 @@ private final class Tile: NSButton {
     }
 
     override func otherMouseUp(with event: NSEvent) {
-        if event.buttonNumber == 2, let middleClick {
+        if event.buttonNumber == 2, let item {
             isHighlighted = false
             let point = convert(event.locationInWindow, from: nil)
             let expanded = NSRect(
                 x: 0, y: -7, width: bounds.width, height: bounds.height + 14 + edgeBottomInset)
             if expanded.contains(point) {
                 flashClick()
-                middleClick()
+                bar?.close?(item)
             }
             return
         }
@@ -387,7 +457,7 @@ private final class Tile: NSButton {
 
     override func mouseDown(with event: NSEvent) {
         label?.dismiss()
-        if event.modifierFlags.contains(.control), contextMenu != nil {
+        if event.modifierFlags.contains(.control), item != nil || contextMenu != nil {
             rightMouseDown(with: event)
         } else if let bar, bar.moveIcon != nil, slot != nil {
             bar.trackPress(self, event: event)
@@ -457,7 +527,6 @@ private final class Tile: NSButton {
         launchReset = nil
         slot = nil
         invoke = nil
-        middleClick = nil
         contextMenu = nil
         launcherURL = nil
         item = nil
@@ -473,11 +542,12 @@ private final class Tile: NSButton {
         isHighlighted = false
     }
 
-    func update(_ window: Window, compact: Bool, badge: Int?, icon: NSImage?, style: BarStyle) {
+    func update(_ window: Window, compact: Bool, badge: Int?, icon: IconCache.Entry?, style: BarStyle) {
         isLauncher = false
         if let item, item.matches(window), item.appName == window.appName,
             item.focused == window.focused, item.minimized == window.minimized,
-            self.compact == compact, self.badge == badge, self.style == style, self.icon === icon
+            self.compact == compact, self.badge == badge, self.style == style,
+            self.icon?.cgImage === icon?.cgImage
         {
             if item.title == window.title { return }
             if compact {
@@ -498,13 +568,23 @@ private final class Tile: NSButton {
         needsDisplay = true
     }
 
+    private func drawIcon(_ entry: IconCache.Entry?, in rect: NSRect, alpha: CGFloat) {
+        guard let cg = entry?.cgImage, let ctx = NSGraphicsContext.current?.cgContext else { return }
+        ctx.saveGState()
+        if alpha < 1 { ctx.setAlpha(alpha) }
+        ctx.translateBy(x: rect.minX, y: rect.maxY)
+        ctx.scaleBy(x: 1, y: -1)
+        ctx.draw(cg, in: CGRect(origin: .zero, size: rect.size))
+        ctx.restoreGState()
+    }
+
     private func drawIndicator(at center: CGFloat) {
         let y = bounds.maxY - 3
         switch indicator {
         case .none:
             return
         case .open, .running:
-            NSColor(white: 0.96, alpha: 0.94).setFill()
+            Self.openDotColor.setFill()
             NSBezierPath(ovalIn: NSRect(x: center - 2, y: y - 2, width: 4, height: 4)).fill()
         case .active:
             Self.mint.setFill()
@@ -513,7 +593,7 @@ private final class Tile: NSButton {
                 xRadius: 1.5, yRadius: 1.5
             ).fill()
         case .minimized:
-            NSColor(white: 0.68, alpha: 1).setFill()
+            Self.minimizedBarColor.setFill()
             NSBezierPath(
                 roundedRect: NSRect(x: center - 4, y: y - 1, width: 8, height: 2),
                 xRadius: 1, yRadius: 1
@@ -523,13 +603,11 @@ private final class Tile: NSButton {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let item else {
-            if isLauncher, let icon {
+            if isLauncher {
                 let x = floor((bounds.width - style.icon) / 2)
                 let iconRect = NSRect(
                     x: x, y: 5 + (isHighlighted ? 1 : 0), width: style.icon, height: style.icon)
-                icon.draw(
-                    in: iconRect, from: .zero, operation: .sourceOver, fraction: 1,
-                    respectFlipped: true, hints: nil)
+                drawIcon(icon, in: iconRect, alpha: 1)
             } else {
                 super.draw(dirtyRect)
             }
@@ -540,42 +618,32 @@ private final class Tile: NSButton {
         let active = indicator == .active
         let x: CGFloat = compact ? floor((bounds.width - style.icon) / 2) : 5
         let iconRect = NSRect(x: x, y: 5 + (isHighlighted ? 1 : 0), width: style.icon, height: style.icon)
-        icon?.draw(
-            in: iconRect, from: .zero, operation: .sourceOver, fraction: item.minimized ? 0.50 : 1,
-            respectFlipped: true, hints: nil)
+        drawIcon(icon, in: iconRect, alpha: item.minimized ? 0.50 : 1)
         drawIndicator(at: iconRect.midX)
         if let badge {
             let text = String(badge) as NSString
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold),
-                .foregroundColor: NSColor.white,
-            ]
-            let size = text.size(withAttributes: attrs)
+            let size = text.size(withAttributes: Self.badgeAttrs)
             let rect = NSRect(x: iconRect.maxX - size.width - 5, y: 2, width: size.width + 8, height: 15)
-            NSColor(white: 0.12, alpha: 1).setFill()
+            Self.badgeFillColor.setFill()
             let path = NSBezierPath(roundedRect: rect, xRadius: 7.5, yRadius: 7.5)
             path.fill()
-            NSColor.white.withAlphaComponent(0.32).setStroke()
+            Self.badgeStrokeColor.setStroke()
             path.stroke()
-            text.draw(at: NSPoint(x: rect.minX + 4, y: 3), withAttributes: attrs)
+            text.draw(at: NSPoint(x: rect.minX + 4, y: 3), withAttributes: Self.badgeAttrs)
         }
         guard !compact else { return }
         let secondary = item.minimized ? "Minimized" : item.appName
         let twoLines = item.title != secondary && style.icon >= 30
-        func line(_ value: String, y: CGFloat, font: NSFont, color: NSColor) {
-            (value as NSString).draw(
-                in: NSRect(
-                    x: style.icon + 10, y: y + (style.icon - 36) / 2, width: bounds.width - style.icon - 18,
-                    height: 17),
-                withAttributes: [.font: font, .foregroundColor: color, .paragraphStyle: Self.style])
-        }
-        line(
-            item.title, y: twoLines ? 6 : 15, font: .systemFont(ofSize: 12.5, weight: .semibold),
-            color: .white.withAlphaComponent(item.minimized ? 0.68 : 0.98))
+        let textX = style.icon + 10
+        let textWidth = bounds.width - style.icon - 18
+        let yOffset = (style.icon - 36) / 2
+        (item.title as NSString).draw(
+            in: NSRect(x: textX, y: (twoLines ? 6 : 15) + yOffset, width: textWidth, height: 17),
+            withAttributes: item.minimized ? Self.titleMinimizedAttrs : Self.titleAttrs)
         if twoLines {
-            line(
-                secondary, y: 24, font: .systemFont(ofSize: 11, weight: .medium),
-                color: active ? Self.mint : NSColor(white: 0.74, alpha: 1))
+            (secondary as NSString).draw(
+                in: NSRect(x: textX, y: 24 + yOffset, width: textWidth, height: 17),
+                withAttributes: active ? Self.secondaryActiveAttrs : Self.secondaryInactiveAttrs)
         }
     }
 }
@@ -713,9 +781,9 @@ final class Bar {
         panel.contentView = surface
     }
 
-    // Keep an icon while its app runs, even with no visible windows.
-    func retainIcons(for running: Set<pid_t>) {
-        iconCache.retainWindows(for: running)
+    // Keep icons for running apps and pinned launchers, evicting everything else.
+    func retainIcons(for running: Set<pid_t>, bundleIDs: Set<String> = []) {
+        iconCache.retain(pids: running, bundleIDs: bundleIDs)
     }
 
     func resetPage() { offset = 0 }
@@ -774,8 +842,13 @@ final class Bar {
         if pending { redraw?() }
     }
 
+    private enum AppKey: Hashable {
+        case bundle(String)
+        case pid(pid_t)
+    }
+
     private struct LabelKey: Hashable {
-        let app: String
+        let app: AppKey
         let title: String
     }
 
@@ -786,6 +859,17 @@ final class Bar {
         }
     }
 
+    fileprivate func windowMenu(for item: Window) -> NSMenu {
+        let app = NSRunningApplication(processIdentifier: item.pid)
+        let pin = app.flatMap(PinnedApp.from)
+        return TileMenu(
+            name: item.appName, running: app,
+            close: { [weak self] in self?.close?(item) },
+            minimize: item.minimized ? nil : { [weak self] in self?.minimize?(item) },
+            newWindow: { [weak self] in self?.newWindow?(item.pid) },
+            pin: pinAction(pin))
+    }
+
     private func pinAction(_ app: PinnedApp?) -> TileMenu.PinAction? {
         guard let pinStore, let app else { return nil }
         let pinned = pinStore.isPinned(app.id)
@@ -794,7 +878,7 @@ final class Bar {
         }
     }
 
-    private func launcher(_ app: PinnedApp, style: BarStyle) -> Tile {
+    private func launcher(_ app: PinnedApp, style: BarStyle, scale: CGFloat) -> Tile {
         let tile = Tile()
         tile.label = hoverLabel
         tile.bar = self
@@ -810,16 +894,17 @@ final class Bar {
             let running = NSRunningApplication.runningApplications(withBundleIdentifier: app.id).first
             return TileMenu(name: app.name, running: running, open: open, pin: self?.pinAction(app))
         }
-        tile.configureLauncher(icon: iconCache.launcherIcon(for: app, size: style.icon), style: style)
+        tile.configureLauncher(icon: iconCache.launcherIcon(for: app, size: style.icon, scale: scale), style: style)
         tile.invoke = open
         return tile
     }
 
     private func displayPins(
-        _ pins: [PinnedApp], layout: BarLayout, style: BarStyle, separate: Bool, bottomInset: CGFloat
+        _ pins: [PinnedApp], layout: BarLayout, style: BarStyle, separate: Bool,
+        bottomInset: CGFloat, scale: CGFloat
     ) {
-        let ids = pins.map(\.id)
-        if ids != launcherIDs || launchers.count != layout.visiblePins {
+        let sameIDs = pins.count == launcherIDs.count && zip(pins, launcherIDs).allSatisfy { $0.id == $1 }
+        if !sameIDs || launchers.count != layout.visiblePins {
             let visible = pins.prefix(layout.visiblePins)
             let keep = Set(visible.map(\.id))
             for (id, tile) in launchers where !keep.contains(id) {
@@ -827,12 +912,11 @@ final class Bar {
                 launchers[id] = nil
             }
             for app in visible where launchers[app.id] == nil {
-                let tile = launcher(app, style: style)
+                let tile = launcher(app, style: style, scale: scale)
                 launchers[app.id] = tile
                 surface.addSubview(tile)
             }
-            launcherIDs = ids
-            iconCache.retainLaunchers(for: Set(ids))
+            launcherIDs = pins.map(\.id)
             more?.removeFromSuperview()
             more = nil
             if layout.morePins {
@@ -864,7 +948,7 @@ final class Bar {
             let tile = index < layout.visiblePins ? launchers[pins[index].id] : more
             if index < layout.visiblePins, let tile, tile.image?.size.width != style.icon {
                 tile.configureLauncher(
-                    icon: iconCache.launcherIcon(for: pins[index], size: style.icon), style: style)
+                    icon: iconCache.launcherIcon(for: pins[index], size: style.icon, scale: scale), style: style)
             }
             tile?.edgeBottomInset = bottomInset
             let box = NSRect(x: x + 1, y: bottomInset + 7, width: style.slot - 2, height: style.tileHeight)
@@ -904,6 +988,7 @@ final class Bar {
         }
         // AppKit can keep the old Dock inset after auto-hide kicks in.
         let area = atScreenEdge ? screen.frame : screen.visibleFrame
+        let scale = max(1, screen.backingScaleFactor)
         let bottomInset = atScreenEdge ? style.edge : 0
         let layout = BarLayout(
             total: windows.count, available: area.width - 24, compact: compact, offset: offset,
@@ -926,7 +1011,8 @@ final class Bar {
             panel.setFrame(frame, display: false)
         }
         displayPins(
-            pins, layout: layout, style: style, separate: windowsBeforePins == nil, bottomInset: bottomInset)
+            pins, layout: layout, style: style, separate: windowsBeforePins == nil,
+            bottomInset: bottomInset, scale: scale)
         while tiles.count > layout.count {
             let tile = tiles.removeLast()
             tile.recycle()
@@ -965,13 +1051,19 @@ final class Bar {
         arrow(previous, back: true)
         arrow(next, back: false)
 
-        let keys = windows.map {
-            LabelKey(app: bundleIDs[$0.pid] ?? "pid:\($0.pid)", title: compact ? "" : $0.title)
-        }
         var counts: [LabelKey: Int] = [:]
-        let numbers = keys.map { key -> Int in
-            counts[key, default: 0] += 1
-            return counts[key]!
+        counts.reserveCapacity(windows.count)
+        var keys: [LabelKey] = []
+        keys.reserveCapacity(windows.count)
+        var numbers: [Int] = []
+        numbers.reserveCapacity(windows.count)
+        for window in windows {
+            let appKey: AppKey = bundleIDs[window.pid].map(AppKey.bundle) ?? .pid(window.pid)
+            let key = LabelKey(app: appKey, title: compact ? "" : window.title)
+            let nextNumber = counts[key, default: 0] + 1
+            counts[key] = nextNumber
+            keys.append(key)
+            numbers.append(nextNumber)
         }
         for (slot, index) in layout.range.enumerated() {
             let item = windows[index]
@@ -981,22 +1073,11 @@ final class Bar {
             if tile.frame != box { tile.frame = box }
             tile.edgeBottomInset = bottomInset
             let badge = counts[keys[index]]! > 1 ? numbers[index] : nil
-            let icon = iconCache.windowIcon(for: item.pid, size: style.icon)
+            let icon = iconCache.windowIcon(
+                for: item.pid, bundleID: bundleIDs[item.pid], size: style.icon, scale: scale)
             tile.bar = self
             tile.slot = IconSlot(window: item, bundleIDs: bundleIDs)
             tile.update(item, compact: compact, badge: badge, icon: icon, style: style)
-            tile.invoke = { [weak self] in self?.choose?(item) }
-            tile.middleClick = { [weak self] in self?.close?(item) }
-            tile.contextMenu = { [weak self] in
-                let app = NSRunningApplication(processIdentifier: item.pid)
-                let pin = app.flatMap(PinnedApp.from)
-                return TileMenu(
-                    name: item.appName, running: app,
-                    close: { [weak self] in self?.close?(item) },
-                    minimize: item.minimized ? nil : { [weak self] in self?.minimize?(item) },
-                    newWindow: { [weak self] in self?.newWindow?(item.pid) },
-                    pin: self?.pinAction(pin))
-            }
         }
         if !panel.isVisible { panel.orderFrontRegardless() }
     }

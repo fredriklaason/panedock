@@ -23,7 +23,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var scheduled = false
     private var dirty = Set<pid_t>()
     private var needsFullScan = false
-    private let fitting = DispatchQueue(label: "PaneDock.fitting", qos: .userInitiated)
+    private let fitting = DispatchQueue(
+        label: "PaneDock.fitting", qos: .userInitiated, autoreleaseFrequency: .workItem)
     private let monitor = WindowMonitor()
     private let fitter = WindowFitter()
     private var resizeWork: DispatchWorkItem?
@@ -48,7 +49,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var hidesDock: Bool { !preferences.bool(forKey: "keepSystemDock") }
     private var trusted = false
     private var hidden = false
-    private let focusQueue = DispatchQueue(label: "PaneDock.focus", qos: .userInitiated)
+    private let focusQueue = DispatchQueue(
+        label: "PaneDock.focus", qos: .userInitiated, autoreleaseFrequency: .workItem)
     private let preferences = UserDefaults.standard
     private var compact: Bool { preferences.bool(forKey: "iconsOnly") }
     private var allDisplays: Bool { preferences.bool(forKey: "allDisplays") }
@@ -462,7 +464,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         updateActivity()
-        trimIcons()
+        if full { trimIcons() }
         monitor.scan(Array(applications.values), full: full, changed: changed)
     }
 
@@ -476,7 +478,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func trimIcons() {
-        iconCache.retainWindows(for: Set(applications.keys))
+        var keepBundles = Set(bundleIDs.values)
+        for pin in pins.apps where !pins.excluded.contains(pin.id) { keepBundles.insert(pin.id) }
+        for hidden in hiddenApps.values { keepBundles.insert(hidden.id) }
+        iconCache.retain(pids: Set(applications.keys), bundleIDs: keepBundles)
     }
 
     private func effectivePins() -> ([PinnedApp], Set<String>) {
@@ -577,9 +582,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if NSEvent.pressedMouseButtons & 1 != 0 && !fresh.isEmpty {
             resizing.formUnion(fresh)
             deferResize()
-        } else {
+        } else if !fresh.isEmpty {
             let areas = workAreas
             fitting.async { self.fitter.update(list, areas: areas, fresh: fresh) }
+        } else if !sameElements {
+            let live = Set(list.map(\.element))
+            fitting.async { self.fitter.prune(keeping: live) }
         }
     }
 

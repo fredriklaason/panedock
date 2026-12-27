@@ -73,6 +73,10 @@ final class WindowFitter {
         }
     }
 
+    func prune(keeping live: Set<AXUIElement>) {
+        applied = applied.filter { live.contains($0.key) }
+    }
+
     func restoreAll(resize: (AXUIElement, CGSize) -> Bool = WindowFitter.resize) {
         let current = applied
         applied.removeAll()

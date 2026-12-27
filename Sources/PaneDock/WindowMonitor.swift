@@ -48,7 +48,8 @@ final class WindowMonitor {
 
     private let reads = OperationQueue()
     private let titleReads = OperationQueue()
-    private let subscriptions = DispatchQueue(label: "PaneDock.observers", qos: .utility)
+    private let subscriptions = DispatchQueue(
+        label: "PaneDock.observers", qos: .utility, autoreleaseFrequency: .workItem)
     private let checkRole: CheckRole?
     private let fetch: Fetch?
     private let fetchTitles: FetchTitles?
@@ -123,10 +124,13 @@ final class WindowMonitor {
             return
         }
         reads.addOperation { [weak candidate] in
-            guard candidate != nil else { return }
-            AXUIElementSetMessagingTimeout(element, 0.18)
-            let supported = Windows.supportsRole(Windows.attribute(kAXSubroleAttribute, of: element) as? String)
-            DispatchQueue.main.async { finish(supported) }
+            autoreleasepool {
+                guard candidate != nil else { return }
+                AXUIElementSetMessagingTimeout(element, 0.18)
+                let supported = Windows.supportsRole(
+                    Windows.attribute(kAXSubroleAttribute, of: element) as? String)
+                DispatchQueue.main.async { finish(supported) }
+            }
         }
     }
 
@@ -202,12 +206,14 @@ final class WindowMonitor {
         }
         // Slow title providers must not occupy workers needed for opens and closes.
         titleReads.addOperation { [weak batch] in
-            var values: [AXUIElement: String] = [:]
-            for element in elements {
-                guard batch != nil else { return }
-                values[element] = Windows.readTitle(element)
+            autoreleasepool {
+                var values: [AXUIElement: String] = [:]
+                for element in elements {
+                    guard batch != nil else { return }
+                    values[element] = Windows.readTitle(element)
+                }
+                DispatchQueue.main.async { [values] in finish(values) }
             }
-            DispatchQueue.main.async { [values] in finish(values) }
         }
     }
 
@@ -329,19 +335,21 @@ final class WindowMonitor {
         }
         let previous = entry.windows
         reads.addOperation { [weak self, weak entry] in
-            let result = Windows.read(app, previous: previous)
-            DispatchQueue.main.async { [weak self, weak entry] in
-                completion(result?.windows)
-                // A newer refresh supersedes this retry. Never poll a hung app.
-                guard retryDetails, result?.incomplete == true, let self, let entry,
-                    self.entries[app.pid] === entry, !entry.reading
-                else { return }
-                let retry = DispatchWorkItem { [weak self, weak entry] in
-                    guard let entry else { return }
-                    self?.query(entry, retryDetails: false)
+            autoreleasepool {
+                let result = Windows.read(app, previous: previous)
+                DispatchQueue.main.async { [weak self, weak entry] in
+                    completion(result?.windows)
+                    // A newer refresh supersedes this retry. Never poll a hung app.
+                    guard retryDetails, result?.incomplete == true, let self, let entry,
+                        self.entries[app.pid] === entry, !entry.reading
+                    else { return }
+                    let retry = DispatchWorkItem { [weak self, weak entry] in
+                        guard let entry else { return }
+                        self?.query(entry, retryDetails: false)
+                    }
+                    entry.detailRetry = retry
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: retry)
                 }
-                entry.detailRetry = retry
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: retry)
             }
         }
     }
