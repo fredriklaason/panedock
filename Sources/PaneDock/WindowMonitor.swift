@@ -126,9 +126,7 @@ final class WindowMonitor {
         reads.addOperation { [weak candidate] in
             autoreleasepool {
                 guard candidate != nil else { return }
-                AXUIElementSetMessagingTimeout(element, 0.18)
-                let supported = Windows.supportsRole(
-                    Windows.attribute(kAXSubroleAttribute, of: element) as? String)
+                let supported = Windows.supportsWindow(element)
                 DispatchQueue.main.async { finish(supported) }
             }
         }

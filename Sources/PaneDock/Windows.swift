@@ -40,23 +40,58 @@ enum Windows {
         return result
     }
 
+    private static func size(from field: Any) -> CGSize? {
+        guard CFGetTypeID(field as CFTypeRef) == AXValueGetTypeID() else { return nil }
+        var size = CGSize.zero
+        guard AXValueGetValue(field as! AXValue, .cgSize, &size),
+            size.width.isFinite, size.height.isFinite, size.width >= 0, size.height >= 0
+        else { return nil }
+        return size
+    }
+
     private static func frame(_ fields: [Any]) -> CGRect? {
         guard CFGetTypeID(fields[3] as CFTypeRef) == AXValueGetTypeID(),
-            CFGetTypeID(fields[4] as CFTypeRef) == AXValueGetTypeID()
+            let size = size(from: fields[4]), size.width > 0, size.height > 0
         else { return nil }
         var position = CGPoint.zero
-        var size = CGSize.zero
         guard AXValueGetValue(fields[3] as! AXValue, .cgPoint, &position),
-            AXValueGetValue(fields[4] as! AXValue, .cgSize, &size)
-        else { return nil }
-        guard position.x.isFinite, position.y.isFinite, size.width.isFinite, size.height.isFinite,
-            size.width > 0, size.height > 0
+            position.x.isFinite, position.y.isFinite
         else { return nil }
         return CGRect(origin: position, size: size)
     }
 
+    private static func hasElement(_ field: Any?) -> Bool {
+        guard let field else { return false }
+        return CFGetTypeID(field as CFTypeRef) == AXUIElementGetTypeID()
+    }
+
     static func supportsRole(_ role: String?) -> Bool {
         role == kAXStandardWindowSubrole || role == kAXDialogSubrole
+    }
+
+    // Filter tiny borderless overlay pills (e.g. macOS input-source "SE"/Caps Lock
+    // cursor indicators, accent pickers, tooltips) that report AXStandardWindow.
+    static func isOverlay(size: CGSize?, minimized: Bool, hasCloseButton: Bool) -> Bool {
+        guard !minimized, !hasCloseButton, let size else { return false }
+        return size.height < 64 || (size.width < 160 && size.height < 100)
+    }
+
+    static func supportsWindow(_ element: AXUIElement) -> Bool {
+        AXUIElementSetMessagingTimeout(element, 0.18)
+        let keys = [kAXSubroleAttribute, kAXSizeAttribute, kAXCloseButtonAttribute] as CFArray
+        var values: CFArray?
+        if AXUIElementCopyMultipleAttributeValues(element, keys, [], &values) == .success,
+            let fields = values as? [Any], fields.count == 3
+        {
+            guard supportsRole(fields[0] as? String) else { return false }
+            return !isOverlay(
+                size: size(from: fields[1]), minimized: false, hasCloseButton: hasElement(fields[2]))
+        }
+        guard supportsRole(attribute(kAXSubroleAttribute, of: element) as? String) else { return false }
+        let rawSize = attribute(kAXSizeAttribute, of: element).flatMap(size(from:))
+        return !isOverlay(
+            size: rawSize, minimized: false,
+            hasCloseButton: hasElement(attribute(kAXCloseButtonAttribute, of: element)))
     }
 
     struct Snapshot {
@@ -86,7 +121,7 @@ enum Windows {
         let keys =
             [
                 kAXSubroleAttribute, kAXTitleAttribute, kAXMinimizedAttribute, kAXPositionAttribute,
-                kAXSizeAttribute, "AXFullScreen",
+                kAXSizeAttribute, "AXFullScreen", kAXCloseButtonAttribute,
             ] as CFArray
         return snapshot(app, elements: elements, focused: focused, previous: previous) { element in
             AXUIElementSetMessagingTimeout(element, 0.18)
@@ -121,13 +156,18 @@ enum Windows {
                     pid: app.pid, element: element, appName: app.name, title: old.title,
                     minimized: old.minimized, focused: selected, frame: old.frame, fullScreen: old.fullScreen)
             }
-            guard status == .success, let fields, fields.count == 6, supportsRole(role)
+            guard status == .success, let fields, fields.count >= 6, supportsRole(role)
             else { return nil }
+            let minimized = fields[2] as? Bool ?? false
+            let hasCloseButton = fields.count > 6 && hasElement(fields[6])
+            if isOverlay(size: size(from: fields[4]), minimized: minimized, hasCloseButton: hasCloseButton) {
+                return nil
+            }
             let isFullScreen = fields[5] as? Bool == true
             return Window(
                 pid: app.pid, element: element, appName: app.name,
                 title: title(fields[1] as? String ?? "", fallback: app.name),
-                minimized: fields[2] as? Bool ?? false,
+                minimized: minimized,
                 focused: selected,
                 frame: frame(fields), canFit: role == kAXStandardWindowSubrole && !isFullScreen,
                 fullScreen: isFullScreen)
@@ -168,9 +208,7 @@ enum Windows {
         // A click can beat discovery. Apply the same role check before acting on
         // a provisional button, including one whose menu was left open.
         guard window.isOpening else { return live }
-        AXUIElementSetMessagingTimeout(window.element, 0.18)
-        let role = attribute(kAXSubroleAttribute, of: window.element) as? String
-        return supportsRole(role) ? live : nil
+        return supportsWindow(window.element) ? live : nil
     }
 
     // Use the window's own close button so the owning app can ask to save.

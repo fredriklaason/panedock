@@ -422,6 +422,44 @@ final class ResponsivenessTests: XCTestCase {
         XCTAssertEqual(fetches, 1)
     }
 
+    func testCursorInputOverlayPillsAreFilteredWithoutDroppingRealOrMinimizedWindows() throws {
+        let elements = (1...4).map { AXUIElementCreateApplication(pid_t(920000 + $0)) }
+        let closeButton = AXUIElementCreateSystemWide()
+        func axPoint(_ x: CGFloat, _ y: CGFloat) throws -> AXValue {
+            var p = CGPoint(x: x, y: y)
+            return try XCTUnwrap(AXValueCreate(.cgPoint, &p))
+        }
+        func axSize(_ w: CGFloat, _ h: CGFloat) throws -> AXValue {
+            var s = CGSize(width: w, height: h)
+            return try XCTUnwrap(AXValueCreate(.cgSize, &s))
+        }
+        let pillSize = try axSize(44, 28)
+        let zeroSize = try axSize(0, 0)
+        let realSize = try axSize(1200, 800)
+        let origin = try axPoint(100, 200)
+        let result = Windows.snapshot(fast, elements: elements, focused: elements[2], previous: []) { element in
+            switch element {
+            case elements[0]:
+                // Tiny borderless cursor/input-source pill ("SE") with no close button.
+                return (.success, [kAXStandardWindowSubrole, "", false, origin, pillSize, false, 0])
+            case elements[1]:
+                // Zero-size borderless helper window.
+                return (.success, [kAXStandardWindowSubrole, "", false, origin, zeroSize, false, 0])
+            case elements[2]:
+                // Real borderless app window (large enough even without a close button).
+                return (.success, [kAXStandardWindowSubrole, "T3 Code", false, origin, realSize, false, 0])
+            default:
+                // Minimized real window whose reported AX size happens to be tiny.
+                return (.success, [kAXStandardWindowSubrole, "Minimized", true, origin, pillSize, false, closeButton])
+            }
+        }
+        XCTAssertEqual(result.windows.map(\.element), [elements[2], elements[3]])
+        XCTAssertTrue(Windows.isOverlay(size: CGSize(width: 44, height: 28), minimized: false, hasCloseButton: false))
+        XCTAssertFalse(Windows.isOverlay(size: CGSize(width: 44, height: 28), minimized: true, hasCloseButton: false))
+        XCTAssertFalse(Windows.isOverlay(size: CGSize(width: 120, height: 50), minimized: false, hasCloseButton: true))
+        XCTAssertFalse(Windows.isOverlay(size: CGSize(width: 320, height: 180), minimized: false, hasCloseButton: false))
+    }
+
     func testMenusStayAboveTheBarAndClampToTheirOwnDisplay() {
         let size = CGSize(width: 156, height: 69)
         for screenX: CGFloat in [-2560, 0, 2560] {
